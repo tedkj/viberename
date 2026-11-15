@@ -1,0 +1,436 @@
+// VibeRename's main window. Layout and drawing only; every decision is made in Rust.
+
+import { Theme, Type, Icons, Icon, Chamfer, IconButton, Button, ButtonKind, Checkbox, Field, TipLayer, Toast, ToastKind } from "@vibeware";
+import { Brand, AboutDialog, CheckRow } from "brand.slint";
+import { StepRow, PreviewRow, HistoryRow } from "types.slint";
+import { AppIcons } from "parts.slint";
+import { StepsColumn } from "steps.slint";
+import { PreviewTable } from "table.slint";
+import { OptionsDialog, HistoryDialog, PromptDialog, RecoveryDialog } from "dialogs.slint";
+
+export { StepRow, PreviewRow, HistoryRow }
+
+export struct ToastItem {
+    id: int,
+    text: string,
+    kind: ToastKind,
+    action: string,
+    // What Copy copies when it is more than the text (a list of failures).
+    detail: string,
+}
+
+export component AppWindow inherits Window {
+    title: "VibeRename";
+    icon: @image-url("../assets/app-128.png");
+    preferred-width: 1180px;
+    preferred-height: 720px;
+    min-width: 920px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Type.ui;
+    default-font-size: Type.small;
+    default-font-weight: Type.regular;
+
+    in property <string> version;
+    in property <string> status-left;
+    in property <string> status-right;
+    in property <bool> status-warn;
+    in property <[ToastItem]> toasts;
+    in-out property <bool> about-open;
+
+    // The source.
+    in property <string> folder;
+    in property <int> folder-seq;
+    in property <bool> subfolders;
+    // The batch.
+    in property <bool> can-rename;
+    in property <string> rename-label: "Rename";
+    in property <string> rename-tip;
+    in property <bool> can-undo;
+    in property <string> undo-tip: "Undo";
+    in property <bool> busy;
+    // The steps.
+    in property <[StepRow]> steps;
+    in property <int> steps-end-seq;
+    in property <[string]> presets;
+    in property <int> preset-index: -1;
+    // The preview.
+    in property <[PreviewRow]> rows;
+    in property <int> what;
+    in property <string> filter;
+    in property <int> sort-key;
+    in property <bool> sort-asc: true;
+    in property <int> all-state;
+    in property <bool> has-source;
+    in property <bool> loading;
+    in property <string> empty-text;
+    in property <string> error-text;
+    in property <float> progress: -2;
+    in property <int> cursor-index: -1;
+    in property <int> scroll-seq;
+    in property <bool> drop-hover;
+    // Dialogs.
+    in-out property <bool> options-open;
+    in property <bool> show-hidden;
+    in-out property <bool> history-open;
+    in property <[HistoryRow]> history-rows;
+    in-out property <bool> prompt-open;
+    in-out property <string> prompt-typed;
+    in property <bool> recovery-open;
+    in property <string> recovery-body;
+    in property <string> recovery-finish: "Finish";
+    // A recovery kept unfinished for items it could not reach: Give up is offered (RVCD4-1).
+    in property <bool> recovery-give-up;
+
+    out property <bool> dialog-open: root.about-open || root.options-open || root.history-open || root.prompt-open || root.recovery-open;
+    property <bool> inert: root.dialog-open || root.busy;
+
+    // About's version line and its install check (the controller's words and states).
+    in property <string> about-line;
+    in property <[CheckRow]> check-rows;
+    in property <bool> checking;
+    in property <bool> checked;
+
+    callback toggle-theme();
+    // About: "Check this install" pressed (the controller runs it on a worker, once at a time),
+    // and the website link.
+    callback check-install();
+    callback open-site();
+    callback toast-action(int);
+    callback toast-dismissed(int);
+    // The last dialog closed: toasts behind it get their full time again.
+    callback dialogs-closed();
+    callback copy-text(string) -> bool;
+    callback folder-accepted(string);
+    callback browse();
+    callback subfolders-toggled(bool);
+    callback rename();
+    callback undo();
+    callback open-history();
+    callback history-undo(int);
+    callback open-options();
+    callback show-hidden-toggled(bool);
+    callback step-text(int, int, string);
+    callback step-option(int, int, int);
+    callback step-flag(int, int, bool);
+    callback step-move(int, int);
+    callback step-remove(int);
+    callback add-step(int);
+    callback preset-picked(int);
+    callback preset-save();
+    callback preset-delete();
+    callback prompt-accepted(string);
+    callback recover-finish();
+    callback recover-roll-back();
+    callback recover-later();
+    callback recover-give-up();
+    callback what-picked(int);
+    callback filter-edited(string);
+    callback sort-picked(int);
+    callback sort-flipped();
+    callback all-clicked();
+    callback row-pressed(int, bool, bool);
+    callback row-check(int);
+    callback list-key(string, bool, bool, int) -> bool;
+    // Keys nothing else took: text, ctrl, shift.
+    callback window-key(string, bool, bool) -> bool;
+
+    public function focus-list() {
+        table.focus-list();
+    }
+
+    // Every popup, before a dialog takes the keyboard.
+    function close-popups() {
+        steps-column.close-popups();
+        table.close-popups();
+    }
+
+    // A folder loaded (or put back): the field shows it, also after the user typed into it.
+    changed dialog-open => {
+        if (!self.dialog-open) {
+            root.dialogs-closed();
+        }
+    }
+    changed folder-seq => {
+        folder-field.text = root.folder;
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        // The window's key catcher is no Tab stop: a Tab past a dialog's last button must not land
+        // here, where Escape would not reach the dialog (About v2 has three stops; 2026-11-04).
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if (!root.dialog-open && root.window-key(e.text, e.modifiers.control, e.modifiers.shift)) {
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // ---- the bar ----
+            Rectangle {
+                height: 48px;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Brand { horizontal-stretch: 0; }
+                    Rectangle { width: 14px; }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        folder-field := Field {
+                            label: "FOLDER";
+                            a11y-name: "Folder";
+                            placeholder: "C:\\Photos\\Trip";
+                            mono: true;
+                            text: root.folder;
+                            inert: root.inert;
+                            accepted(t) => {
+                                root.folder-accepted(t);
+                                table.focus-list();
+                            }
+                            // Escape, or leaving the field, puts the loaded folder back.
+                            escaped => {
+                                self.text = root.folder;
+                                table.focus-list();
+                                false
+                            }
+                            blurred => { self.text = root.folder; }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button { text: "Browse"; icon: Icons.folder-open; tooltip: "Pick a folder"; inert: root.inert; enabled: !root.busy; clicked => { root.browse(); } }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Checkbox {
+                            text: "Subfolders";
+                            checked: root.subfolders;
+                            controlled: true;
+                            inert: root.inert;
+                            enabled: !root.busy;
+                            toggled(v) => { root.subfolders-toggled(v); }
+                        }
+                    }
+                    Rectangle { width: 10px; }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: root.rename-label;
+                            icon: AppIcons.rename;
+                            kind: ButtonKind.primary;
+                            enabled: root.can-rename && !root.busy;
+                            tooltip: root.rename-tip;
+                            inert: root.inert;
+                            clicked => { root.rename(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton { icon: AppIcons.undo; label: "Undo last rename"; tooltip: root.undo-tip; enabled: root.can-undo && !root.busy; inert: root.inert; clicked => { root.undo(); } }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: AppIcons.history;
+                            label: "History";
+                            enabled: !root.busy;
+                            tooltip: "History";
+                            inert: root.inert;
+                            clicked => {
+                                root.close-popups();
+                                root.open-history();
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: Icons.settings;
+                            label: "Options";
+                            enabled: !root.busy;
+                            tooltip: "Options";
+                            inert: root.inert;
+                            clicked => {
+                                root.close-popups();
+                                root.open-options();
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton { icon: Icons.theme; label: "Theme"; tooltip: Theme.dark ? "Light theme" : "Dark theme"; inert: root.dialog-open; clicked => { root.toggle-theme(); } }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: Icons.info;
+                            label: "About";
+                            tooltip: "About VibeRename";
+                            inert: root.dialog-open;
+                            clicked => {
+                                root.close-popups();
+                                root.about-open = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+
+            // ---- the work area: the steps, the preview ----
+            HorizontalLayout {
+                vertical-stretch: 1;
+                steps-column := StepsColumn {
+                    width: 360px;
+                    steps: root.steps;
+                    end-seq: root.steps-end-seq;
+                    presets: root.presets;
+                    preset-index: root.preset-index;
+                    inert: root.inert;
+                    step-text(i, s, v) => { root.step-text(i, s, v); }
+                    step-option(i, s, v) => { root.step-option(i, s, v); }
+                    step-flag(i, s, v) => { root.step-flag(i, s, v); }
+                    step-move(i, d) => { root.step-move(i, d); }
+                    step-remove(i) => { root.step-remove(i); }
+                    add-step(k) => { root.add-step(k); }
+                    preset-picked(i) => { root.preset-picked(i); }
+                    preset-save => {
+                        root.close-popups();
+                        root.preset-save();
+                    }
+                    preset-delete => { root.preset-delete(); }
+                }
+                Rectangle { width: 1px; background: Theme.line; }
+                table := PreviewTable {
+                    horizontal-stretch: 1;
+                    rows: root.rows;
+                    what: root.what;
+                    filter: root.filter;
+                    sort-key: root.sort-key;
+                    sort-asc: root.sort-asc;
+                    all-state: root.all-state;
+                    has-source: root.has-source;
+                    loading: root.loading;
+                    empty-text: root.empty-text;
+                    error-text: root.error-text;
+                    progress: root.progress;
+                    cursor-index: root.cursor-index;
+                    scroll-seq: root.scroll-seq;
+                    drop-hover: root.drop-hover;
+                    inert: root.inert;
+                    what-picked(i) => { root.what-picked(i); }
+                    filter-edited(t) => { root.filter-edited(t); }
+                    sort-picked(i) => { root.sort-picked(i); }
+                    sort-flipped => { root.sort-flipped(); }
+                    all-clicked => { root.all-clicked(); }
+                    row-pressed(i, c, s) => { root.row-pressed(i, c, s); }
+                    row-check(i) => { root.row-check(i); }
+                    list-key(t, c, s, p) => { root.list-key(t, c, s, p) }
+                    browse => { root.browse(); }
+                }
+            }
+
+            // ---- the status line ----
+            Rectangle { height: 1px; background: Theme.line; }
+            Rectangle {
+                height: 26px;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    Text { text: root.status-left; color: root.status-warn ? Theme.danger-text : Theme.ink-2; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    Text { text: root.status-right; font-family: Type.mono; color: Theme.ink-3; vertical-alignment: center; overflow: elide; max-width: 520px; }
+                }
+            }
+        }
+    }
+
+    // Toasts, newest at the bottom, above the status line. Behind an open dialog they stay on
+    // screen under the scrim, inert: Tab cannot reach their buttons.
+    VerticalLayout {
+        x: root.width - self.width - 14px;
+        y: root.height - self.height - 40px;
+        width: 380px;
+        height: self.preferred-height;
+        spacing: 8px;
+        for t in root.toasts: Toast {
+            text: t.text;
+            kind: t.kind;
+            action: t.action;
+            inert: root.dialog-open;
+            action-clicked => { root.toast-action(t.id); }
+            dismissed => { root.toast-dismissed(t.id); }
+            copy => { root.copy-text(t.detail != "" ? t.detail : t.text) }
+        }
+    }
+
+    if root.options-open: OptionsDialog {
+        width: root.width;
+        height: root.height;
+        show-hidden: root.show-hidden;
+        show-hidden-toggled(v) => { root.show-hidden-toggled(v); }
+        closed => {
+            root.options-open = false;
+            table.focus-list();
+        }
+    }
+
+    if root.history-open: HistoryDialog {
+        width: root.width;
+        height: root.height;
+        rows: root.history-rows;
+        undo(i) => { root.history-undo(i); }
+        closed => {
+            root.history-open = false;
+            table.focus-list();
+        }
+    }
+
+    if root.prompt-open: PromptDialog {
+        width: root.width;
+        height: root.height;
+        title: "Save as preset";
+        label: "A name for these steps (an existing name is replaced)";
+        typed <=> root.prompt-typed;
+        accepted(t) => { root.prompt-accepted(t); }
+        cancelled => {
+            root.prompt-open = false;
+            table.focus-list();
+        }
+    }
+
+    if root.recovery-open: RecoveryDialog {
+        width: root.width;
+        height: root.height;
+        body: root.recovery-body;
+        finish-text: root.recovery-finish;
+        can-give-up: root.recovery-give-up;
+        finish => { root.recover-finish(); }
+        roll-back => { root.recover-roll-back(); }
+        later => { root.recover-later(); }
+        give-up => { root.recover-give-up(); }
+    }
+
+    if root.about-open: AboutDialog {
+        width: root.width;
+        height: root.height;
+        line: root.about-line;
+        rows: root.check-rows;
+        checking: root.checking;
+        checked: root.checked;
+        check => { root.check-install(); }
+        open-site => { root.open-site(); }
+        closed => {
+            root.about-open = false;
+            table.focus-list();
+        }
+    }
+
+    TipLayer {}
+
+    init => { table.focus-list(); }
+}

@@ -1,0 +1,120 @@
+// VibeRename's own small parts and icons (the shared design system stays untouched in vibeware/).
+
+import { Theme, Type, Chamfer } from "@vibeware";
+
+// On the VibeWare icon grid (16 units, 1-unit strokes, 0/45/90 degrees, see vibeware/icons.slint).
+export global AppIcons {
+    // A hooked arrow back: the head to the left, the shaft turning down and back.
+    out property <string> undo: "M 5.5 2.5 L 2.5 5.5 L 5.5 8.5 M 3 5.5 L 11.5 5.5 L 14.5 8.5 L 14.5 10.5 L 11.5 13.5 L 6 13.5";
+    // An octagonal clock.
+    out property <string> history: "M 5.5 2.5 L 11.5 2.5 L 14.5 5.5 L 14.5 11.5 L 11.5 14.5 L 5.5 14.5 L 2.5 11.5 L 2.5 5.5 Z M 8.5 5 L 8.5 8.5 L 11 8.5";
+    // Sort: an arrow and three bars shortening (ascending) or growing (descending).
+    out property <string> sort-asc: "M 4.5 2 L 4.5 14 M 2 11.5 L 4.5 14 L 7 11.5 M 9 3.5 L 11 3.5 M 9 8.5 L 13 8.5 M 9 13.5 L 15 13.5";
+    out property <string> sort-desc: "M 4.5 2 L 4.5 14 M 2 11.5 L 4.5 14 L 7 11.5 M 9 3.5 L 15 3.5 M 9 8.5 L 13 8.5 M 9 13.5 L 11 13.5";
+    // A text cursor between two name blocks: the rename mark.
+    out property <string> rename: "M 1.5 4.5 L 6.5 4.5 L 6.5 12.5 L 1.5 12.5 Z M 10.5 4.5 L 15.5 4.5 L 15.5 12.5 L 10.5 12.5 Z M 8.5 2 L 8.5 15 M 7 2.5 L 10 2.5 M 7 14.5 L 10 14.5";
+}
+
+// A checkbox whose label is a heading (a step card's kind): the same box as `Checkbox`, the
+// text in the strong weight.
+export component TitleCheck {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> inert;
+    callback toggled(bool);
+
+    height: 20px;
+    min-width: lay.preferred-width;
+    horizontal-stretch: 0;
+    forward-focus: fs;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(!root.checked); }
+
+    fs := FocusScope {
+        focus-on-tab-navigation: !root.inert;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " ") {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            reject
+        }
+    }
+    lay := HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Chamfer {
+                width: 14px;
+                height: 14px;
+                cut: 3px;
+                fill: root.checked ? Theme.accent : Theme.bg;
+                stroke: fs.has-focus ? Theme.focus : root.checked ? transparent : (ta.has-hover ? Theme.ink-3 : Theme.line-strong);
+                if root.checked: Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-x: 0.75;
+                    viewbox-y: 0.75;
+                    viewbox-width: 12.5;
+                    viewbox-height: 12.5;
+                    commands: "M 3 7 L 6 10 L 11.5 4.5";
+                    stroke: Theme.accent-ink;
+                    stroke-width: 1.5px;
+                    fill: transparent;
+                }
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.checked ? Theme.ink : Theme.ink-3;
+            font-size: Type.small;
+            font-weight: Type.strong;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+// A row's include box: drawn only (the row is the one accessibility node and says it).
+export component RowCheck inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> partial;
+    in property <bool> hot;
+    width: 14px;
+    height: 14px;
+    accessible-role: none;
+    Chamfer {
+        width: 100%;
+        height: 100%;
+        cut: 3px;
+        fill: root.checked || root.partial ? Theme.accent : Theme.bg;
+        stroke: root.checked || root.partial ? transparent : (root.hot ? Theme.ink-3 : Theme.line-strong);
+        if root.checked && !root.partial: Path {
+            width: 100%;
+            height: 100%;
+            viewbox-x: 0.75;
+            viewbox-y: 0.75;
+            viewbox-width: 12.5;
+            viewbox-height: 12.5;
+            commands: "M 3 7 L 6 10 L 11.5 4.5";
+            stroke: Theme.accent-ink;
+            stroke-width: 1.5px;
+            fill: transparent;
+        }
+        if root.partial: Rectangle {
+            x: 3px;
+            y: 6px;
+            width: 8px;
+            height: 2px;
+            background: Theme.accent-ink;
+        }
+    }
+}

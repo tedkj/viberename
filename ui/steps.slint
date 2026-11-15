@@ -1,0 +1,376 @@
+// The left column: presets, the step cards, Add step. Every edit goes to Rust as (step, slot,
+// value); Rust recompiles the step and the preview follows.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Type, Icons, Icon, Chamfer, Button, ButtonKind, IconButton, Checkbox, Segmented, Select, Menu, MenuEntry, Field } from "@vibeware";
+import { StepRow } from "types.slint";
+import { TitleCheck, AppIcons } from "parts.slint";
+
+// A text slot's field: marked when the step blames it.
+component SlotField inherits Field {
+    in property <int> slot;
+    in property <int> bad;
+    invalid: root.bad == root.slot;
+}
+
+component StepCard inherits Chamfer {
+    in property <StepRow> step;
+    in property <bool> inert;
+    callback text(int, string);
+    callback option(int, int);
+    callback flag(int, bool);
+    callback move(int);
+    callback remove();
+
+    fill: Theme.surface;
+    stroke: root.step.error != "" ? Theme.danger.with-alpha(0.55) : Theme.line;
+    height: col.preferred-height;
+    accessible-role: groupbox;
+    accessible-label: root.step.title + " step";
+
+    col := VerticalLayout {
+        padding: 10px;
+        padding-top: 6px;
+        spacing: 8px;
+
+        // Header: on/off with the kind, the scope, move and remove.
+        HorizontalLayout {
+            height: Theme.control-h;
+            spacing: 2px;
+            VerticalLayout {
+                alignment: center;
+                TitleCheck {
+                    text: root.step.title;
+                    checked: root.step.enabled;
+                    inert: root.inert;
+                    toggled(v) => { root.flag(0, v); }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if !root.step.fixed-scope: VerticalLayout {
+                alignment: center;
+                Select {
+                    label: "Scope";
+                    options: ["Name", "Extension", "Name + ext"];
+                    selected: root.step.scope;
+                    controlled: true;
+                    inert: root.inert;
+                    width: 108px;
+                    changed(i) => { root.option(0, i); }
+                }
+            }
+            Rectangle { width: 4px; }
+            VerticalLayout {
+                alignment: center;
+                IconButton { icon: Icons.chevron-up; label: "Move up"; tooltip: "Move up"; enabled: !root.step.first; inert: root.inert; clicked => { root.move(-1); } }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton { icon: Icons.chevron-down; label: "Move down"; tooltip: "Move down"; enabled: !root.step.last; inert: root.inert; clicked => { root.move(1); } }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton { icon: Icons.x; label: "Remove step"; tooltip: "Remove step"; inert: root.inert; clicked => { root.remove(); } }
+            }
+        }
+
+        // ---- Replace ----
+        if root.step.kind == 0: VerticalLayout {
+            spacing: 8px;
+            SlotField { slot: 1; bad: root.step.bad; label: "FIND"; a11y-name: "Find"; mono: true; text: root.step.t1; inert: root.inert; edited(t) => { root.text(1, t); } }
+            SlotField { slot: 2; bad: root.step.bad; label: "WITH"; a11y-name: "Replace with"; mono: true; text: root.step.t2; inert: root.inert; edited(t) => { root.text(2, t); } }
+            HorizontalLayout {
+                spacing: 14px;
+                VerticalLayout {
+                    alignment: center;
+                    Checkbox { text: "Match case"; checked: root.step.f1; controlled: true; inert: root.inert; toggled(v) => { root.flag(1, v); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Checkbox { text: "Regex"; checked: root.step.f2; controlled: true; inert: root.inert; toggled(v) => { root.flag(2, v); } }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Segmented { label: "Occurrences"; options: ["All", "First"]; selected: root.step.o1; controlled: true; inert: root.inert; changed(i) => { root.option(1, i); } }
+            }
+        }
+
+        // ---- Insert ----
+        if root.step.kind == 1: VerticalLayout {
+            spacing: 8px;
+            SlotField { slot: 1; bad: root.step.bad; label: "TEXT"; a11y-name: "Text to insert"; text: root.step.t1; inert: root.inert; edited(t) => { root.text(1, t); } }
+            HorizontalLayout {
+                spacing: 8px;
+                Segmented { label: "Insert at"; options: ["Start", "End", "Position"]; selected: root.step.o1; controlled: true; inert: root.inert; changed(i) => { root.option(1, i); } }
+                if root.step.o1 == 2: SlotField { slot: 2; bad: root.step.bad; label: "POS"; a11y-name: "Position"; mono: true; width: 72px; text: root.step.t2; inert: root.inert; edited(t) => { root.text(2, t); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            // On its own line: beside Segmented and POS it ran over the card's padding.
+            if root.step.o1 == 2: HorizontalLayout {
+                Checkbox { text: "From end"; checked: root.step.f1; controlled: true; inert: root.inert; toggled(v) => { root.flag(1, v); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // ---- Remove ----
+        if root.step.kind == 2: VerticalLayout {
+            spacing: 8px;
+            Select {
+                label: "Remove";
+                options: ["First characters", "Last characters", "Characters from a position", "Text in ( ) [ ] { }", "Digits", "Symbols"];
+                selected: root.step.o1;
+                controlled: true;
+                inert: root.inert;
+                horizontal-stretch: 1;
+                changed(i) => { root.option(1, i); }
+            }
+            if root.step.o1 <= 2: HorizontalLayout {
+                spacing: 8px;
+                SlotField { slot: 1; bad: root.step.bad; label: "COUNT"; a11y-name: "How many"; mono: true; width: 96px; text: root.step.t1; inert: root.inert; edited(t) => { root.text(1, t); } }
+                if root.step.o1 == 2: SlotField { slot: 2; bad: root.step.bad; label: "FROM"; a11y-name: "From position"; mono: true; width: 88px; text: root.step.t2; inert: root.inert; edited(t) => { root.text(2, t); } }
+                if root.step.o1 == 2: VerticalLayout {
+                    alignment: center;
+                    Checkbox { text: "From end"; checked: root.step.f1; controlled: true; inert: root.inert; toggled(v) => { root.flag(1, v); } }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // ---- Case ----
+        if root.step.kind == 3: HorizontalLayout {
+            Segmented { label: "Case"; options: ["lower", "UPPER", "Title", "Sentence"]; selected: root.step.o1; controlled: true; inert: root.inert; changed(i) => { root.option(1, i); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        // ---- Number ----
+        if root.step.kind == 4: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                SlotField { slot: 1; bad: root.step.bad; label: "START"; a11y-name: "Start at"; mono: true; text: root.step.t1; inert: root.inert; edited(t) => { root.text(1, t); } }
+                SlotField { slot: 2; bad: root.step.bad; label: "STEP"; a11y-name: "Step"; mono: true; text: root.step.t2; inert: root.inert; edited(t) => { root.text(2, t); } }
+                SlotField { slot: 3; bad: root.step.bad; label: "DIGITS"; a11y-name: "Digits"; mono: true; text: root.step.t3; inert: root.inert; edited(t) => { root.text(3, t); } }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Segmented { label: "Number at"; options: ["Start", "End", "Name"]; selected: root.step.o1; controlled: true; inert: root.inert; changed(i) => { root.option(1, i); } }
+                if root.step.o1 != 2: SlotField { slot: 4; bad: root.step.bad; label: "SEP"; a11y-name: "Separator"; mono: true; width: 80px; text: root.step.t4; inert: root.inert; edited(t) => { root.text(4, t); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                Checkbox { text: "Restart in each folder"; checked: root.step.f1; controlled: true; inert: root.inert; toggled(v) => { root.flag(1, v); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // ---- Date ----
+        if root.step.kind == 5: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                Segmented { label: "Date"; options: ["Modified", "Created", "Taken"]; selected: root.step.o1; controlled: true; inert: root.inert; changed(i) => { root.option(1, i); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            SlotField { slot: 1; bad: root.step.bad; label: "FORMAT"; a11y-name: "Date format"; placeholder: "YYYY-MM-DD hh.mm.ss"; mono: true; text: root.step.t1; inert: root.inert; edited(t) => { root.text(1, t); } }
+            HorizontalLayout {
+                spacing: 8px;
+                Segmented { label: "Date at"; options: ["Start", "End", "Name"]; selected: root.step.o2; controlled: true; inert: root.inert; changed(i) => { root.option(2, i); } }
+                if root.step.o2 != 2: SlotField { slot: 2; bad: root.step.bad; label: "SEP"; a11y-name: "Separator"; mono: true; width: 80px; text: root.step.t2; inert: root.inert; edited(t) => { root.text(2, t); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // ---- Clean up ----
+        if root.step.kind == 6: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 14px;
+                Checkbox { text: "Trim"; checked: root.step.f1; controlled: true; inert: root.inert; toggled(v) => { root.flag(1, v); } }
+                Checkbox { text: "Collapse spaces"; checked: root.step.f2; controlled: true; inert: root.inert; toggled(v) => { root.flag(2, v); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 14px;
+                Checkbox { text: "Remove accents"; checked: root.step.f3; controlled: true; inert: root.inert; toggled(v) => { root.flag(3, v); } }
+                Checkbox { text: "Strip invalid characters"; checked: root.step.f4; controlled: true; inert: root.inert; toggled(v) => { root.flag(4, v); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Select {
+                label: "Spaces";
+                options: ["Spaces as they are", "Spaces to _", "Spaces to -", "Spaces to .", "_ to spaces", "- to spaces", ". to spaces"];
+                selected: root.step.o1;
+                controlled: true;
+                inert: root.inert;
+                horizontal-stretch: 1;
+                changed(i) => { root.option(1, i); }
+            }
+        }
+
+        // ---- Extension ----
+        if root.step.kind == 7: HorizontalLayout {
+            spacing: 8px;
+            Segmented { label: "Extension"; options: ["Set", "lower", "UPPER", "Remove"]; selected: root.step.o1; controlled: true; inert: root.inert; changed(i) => { root.option(1, i); } }
+            if root.step.o1 == 0: SlotField { slot: 1; bad: root.step.bad; label: "EXT"; a11y-name: "New extension"; mono: true; text: root.step.t1; inert: root.inert; edited(t) => { root.text(1, t); } }
+            if root.step.o1 != 0: Rectangle { horizontal-stretch: 1; }
+        }
+
+        // ---- Template ----
+        if root.step.kind == 8: VerticalLayout {
+            spacing: 6px;
+            SlotField { slot: 1; bad: root.step.bad; label: "NAME"; a11y-name: "Template"; mono: true; text: root.step.t1; inert: root.inert; edited(t) => { root.text(1, t); } }
+            // Two set lines (a wrapping text would not tell the card its height in time).
+            Text {
+                text: "{name} {ext} {n} {n:3} {parent} {size}";
+                font-family: Type.mono;
+                font-size: Type.small;
+                color: Theme.ink-3;
+            }
+            Text {
+                text: "{date:YYYY-MM-DD} {taken:YYYYMMDD_hhmmss}";
+                font-family: Type.mono;
+                font-size: Type.small;
+                color: Theme.ink-3;
+            }
+        }
+
+        if root.step.error != "": Text {
+            text: root.step.error;
+            wrap: word-wrap;
+            // In `if`/`for` rows (family rule for Slint 1.18.1); the card's own height already
+            // counts every line.
+            min-height: self.preferred-height;
+            font-size: Type.small;
+            color: Theme.danger-text;
+        }
+    }
+}
+
+export component StepsColumn inherits Rectangle {
+    in property <[StepRow]> steps;
+    in property <[string]> presets;
+    in property <int> preset-index: -1;
+    in property <bool> inert;
+    // Bumped by Rust when a step was added: the column scrolls to its end, where it is.
+    in property <int> end-seq;
+    callback step-text(int, int, string);
+    callback step-option(int, int, int);
+    callback step-flag(int, int, bool);
+    callback step-move(int, int);
+    callback step-remove(int);
+    callback add-step(int);
+    callback preset-picked(int);
+    callback preset-save();
+    callback preset-delete();
+
+    public function close-popups() {
+        add-menu.close();
+        preset-select.close();
+    }
+
+    // After layout (a scroll set in the handler would land before the new card is laid out).
+    changed end-seq => { to-end.running = true; }
+    to-end := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            sv.content-y = Math.min(0px, sv.visible-height - sv.content-height);
+        }
+    }
+
+    VerticalLayout {
+        // Presets.
+        Rectangle {
+            height: 40px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    preset-select := Select {
+                        label: "Presets";
+                        placeholder: root.presets.length == 0 ? "No presets yet" : "Presets";
+                        options: root.presets;
+                        selected: root.preset-index;
+                        controlled: true;
+                        inert: root.inert;
+                        horizontal-stretch: 1;
+                        footer: "Save these steps as a preset…";
+                        footer-icon: Icons.bookmark;
+                        changed(i) => { root.preset-picked(i); }
+                        footer-clicked => { root.preset-save(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: Icons.trash;
+                        label: "Delete preset";
+                        tooltip: root.preset-index >= 0 ? "Delete the preset " + root.presets[root.preset-index] : "Pick a preset to delete it";
+                        enabled: root.preset-index >= 0;
+                        inert: root.inert;
+                        clicked => { root.preset-delete(); }
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        }
+
+        sv := ScrollView {
+            vertical-stretch: 1;
+            content-height: cards.preferred-height;
+            cards := VerticalLayout {
+                width: sv.visible-width;
+                padding: 12px;
+                spacing: 10px;
+                alignment: start;
+                for s[i] in root.steps: StepCard {
+                    step: s;
+                    inert: root.inert;
+                    text(slot, v) => { root.step-text(i, slot, v); }
+                    option(slot, v) => { root.step-option(i, slot, v); }
+                    flag(slot, v) => { root.step-flag(i, slot, v); }
+                    move(d) => { root.step-move(i, d); }
+                    remove => { root.step-remove(i); }
+                }
+                if root.steps.length == 0: Text {
+                    text: "No steps yet: add one, and the new names appear as you type.";
+                    wrap: word-wrap;
+                    min-height: self.preferred-height; // shown through `if` (Slint 1.18.1)
+                    color: Theme.ink-3;
+                    font-size: Type.small;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    add-button := Button {
+                        text: "Add step";
+                        icon: Icons.plus;
+                        inert: root.inert;
+                        clicked => { add-menu.show(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // The Add step menu, placed under its button (a popup lays out on its own).
+    add-menu := Menu {
+        x: add-button.absolute-position.x - root.absolute-position.x;
+        // Below the button, or above it when the column has no room left under it.
+        property <length> by: add-button.absolute-position.y - root.absolute-position.y;
+        y: self.by + add-button.height + 2px + self.height <= root.height ? self.by + add-button.height + 2px : self.by - self.height - 2px;
+        menu-width: 200px;
+        entries: [
+            { label: "Replace", icon: Icons.search },
+            { label: "Insert", icon: Icons.plus },
+            { label: "Remove", icon: Icons.x },
+            { label: "Case", icon: Icons.pencil },
+            { label: "Number", icon: Icons.menu },
+            { label: "Date", icon: AppIcons.history },
+            { label: "Clean up", icon: Icons.check },
+            { label: "Extension", icon: Icons.file },
+            { label: "Template", icon: Icons.code },
+        ];
+        activated(k) => { root.add-step(k); }
+    }
+}

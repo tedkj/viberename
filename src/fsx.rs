@@ -1,0 +1,503 @@
+//! The few file system calls VibeRename makes, straight to Windows: list a folder, look at one
+//! entry, rename without ever replacing, and Explorer's own name order. Every path goes out as
+//! a `\\?\` path, so long paths work and nothing is reinterpreted on the way.
+
+use crate::rules::Stamp;
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+
+/// One directory entry as FindFirstFile reports it.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub name: String,
+    pub attrs: u32,
+    pub reparse_tag: u32,
+    pub size: u64,
+    /// FILETIME ticks (100 ns since 1601, UTC).
+    pub modified: u64,
+    pub created: u64,
+    /// The name on disk is not valid UTF-16 (a lone surrogate): `name` stands in for it with
+    /// U+FFFD, so a path built from it points at another name (or another file).
+    pub lossy: bool,
+}
+
+pub const ATTR_HIDDEN: u32 = 0x2;
+pub const ATTR_SYSTEM: u32 = 0x4;
+pub const ATTR_DIRECTORY: u32 = 0x10;
+pub const ATTR_REPARSE: u32 = 0x400;
+pub const ATTR_OFFLINE: u32 = 0x1000;
+pub const ATTR_RECALL_ON_OPEN: u32 = 0x4_0000;
+pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+const TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const TAG_SYMLINK: u32 = 0xA000_000C;
+
+impl Found {
+    pub fn is_dir(&self) -> bool {
+        self.attrs & ATTR_DIRECTORY != 0
+    }
+    /// A symbolic link or a junction (cloud placeholders are reparse points too, but plain
+    /// files and folders to the user).
+    pub fn is_link(&self) -> bool {
+        self.attrs & ATTR_REPARSE != 0 && matches!(self.reparse_tag, TAG_SYMLINK | TAG_MOUNT_POINT)
+    }
+    pub fn hidden(&self) -> bool {
+        self.attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0
+    }
+    /// An online-only cloud file (OneDrive and the like): reading any of its bytes makes the
+    /// provider download the whole file, so it is never opened (X15WFS-3).
+    pub fn online_only(&self) -> bool {
+        self.attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0
+    }
+}
+
+/// `path` as a `\\?\` path, NUL-terminated.
+pub fn long(path: &Path) -> Vec<u16> {
+    let s = path.as_os_str().to_string_lossy().replace('/', "\\");
+    let full = if s.starts_with("\\\\?\\") {
+        s
+    } else if let Some(unc) = s.strip_prefix("\\\\") {
+        format!("\\\\?\\UNC\\{unc}")
+    } else {
+        format!("\\\\?\\{s}")
+    };
+    full.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A folder path as the app keeps it: absolute, `..` resolved, no trailing separator (but
+/// `C:\` keeps its own).
+/// An absolute path without `.` or `..` parts is kept as typed: Windows' own resolving
+/// (GetFullPathNameW, behind `std::path::absolute`) drops a trailing dot or space, and a folder
+/// named `end.` (made by another system) would become another folder (C34). A doubled
+/// separator (`C:\a\\b`, pasted or hand-joined) is collapsed: its `\\?\` form names nothing.
+pub fn normalize(path: &Path) -> PathBuf {
+    let typed = path.as_os_str().to_string_lossy().replace('/', "\\");
+    let plain = Path::new(&typed).is_absolute() && !typed.starts_with("\\\\?\\") && typed.split('\\').skip(1).all(|c| c != "." && c != "..");
+    let abs = if plain {
+        // A share's leading `\\` is its own; any other run of separators is one.
+        let (lead, rest) = if let Some(r) = typed.strip_prefix("\\\\") { ("\\\\", r) } else { ("", typed.as_str()) };
+        let mut s = String::from(lead);
+        for (i, part) in rest.split('\\').enumerate() {
+            if i > 0 && part.is_empty() {
+                continue;
+            }
+            if i > 0 {
+                s.push('\\');
+            }
+            s.push_str(part);
+        }
+        // A trailing separator (`C:\`) is kept here; the trim below decides.
+        if rest.ends_with('\\') {
+            s.push('\\');
+        }
+        PathBuf::from(s)
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let s = abs.to_string_lossy().to_string();
+    let t = s.trim_end_matches(['\\', '/']);
+    if t.len() == 2 && t.ends_with(':') { PathBuf::from(format!("{t}\\")) } else { PathBuf::from(t) }
+}
+
+fn found(d: &windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW) -> Found {
+    let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
+    let ft = |f: &windows_sys::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    Found {
+        name: String::from_utf16_lossy(&d.cFileName[..len]),
+        attrs: d.dwFileAttributes,
+        reparse_tag: if d.dwFileAttributes & ATTR_REPARSE != 0 { d.dwReserved0 } else { 0 },
+        size: ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64,
+        modified: ft(&d.ftLastWriteTime),
+        created: ft(&d.ftCreationTime),
+        lossy: String::from_utf16(&d.cFileName[..len]).is_err(),
+    }
+}
+
+/// Every entry of `dir` (not `.` and `..`).
+pub fn list(dir: &Path) -> std::io::Result<Vec<Found>> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    };
+    let pattern = long(&dir.join("*"));
+    let mut out = Vec::new();
+    unsafe {
+        let mut d: WIN32_FIND_DATAW = std::mem::zeroed();
+        let h = FindFirstFileExW(pattern.as_ptr(), FindExInfoBasic, (&mut d as *mut WIN32_FIND_DATAW).cast(), FindExSearchNameMatch, std::ptr::null(), FIND_FIRST_EX_LARGE_FETCH);
+        if h == INVALID_HANDLE_VALUE {
+            let e = GetLastError();
+            // An empty folder (a drive root with nothing in it) answers "not found".
+            return if e == ERROR_FILE_NOT_FOUND && is_dir(dir) { Ok(out) } else { Err(std::io::Error::from_raw_os_error(e as i32)) };
+        }
+        loop {
+            let f = found(&d);
+            if f.name != "." && f.name != ".." {
+                out.push(f);
+            }
+            if FindNextFileW(h, &mut d) == 0 {
+                let e = GetLastError();
+                FindClose(h);
+                if e == ERROR_NO_MORE_FILES {
+                    break;
+                }
+                return Err(std::io::Error::from_raw_os_error(e as i32));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The entry at `path` itself, with its name spelled as the disk has it.
+pub fn stat(path: &Path) -> std::io::Result<Found> {
+    use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW};
+    let s = path.to_string_lossy();
+    if s.contains(['*', '?']) {
+        return Err(std::io::Error::from_raw_os_error(123)); // a wildcard would list, not look
+    }
+    let p = long(path);
+    unsafe {
+        let mut d: WIN32_FIND_DATAW = std::mem::zeroed();
+        let h = FindFirstFileExW(p.as_ptr(), FindExInfoBasic, (&mut d as *mut WIN32_FIND_DATAW).cast(), FindExSearchNameMatch, std::ptr::null(), 0);
+        if h == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::from_raw_os_error(GetLastError() as i32));
+        }
+        FindClose(h);
+        Ok(found(&d))
+    }
+}
+
+/// The attributes of the entry at `path`, or why they cannot be had (gone, or unknown: a share
+/// that does not answer, a drive not ready, access denied).
+pub fn attrs(path: &Path) -> std::io::Result<u32> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let a = unsafe { GetFileAttributesW(long(path).as_ptr()) };
+    if a == INVALID_FILE_ATTRIBUTES {
+        return Err(std::io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+    }
+    Ok(a)
+}
+
+/// "Not there" (file or path not found), as opposed to "could not be asked".
+pub fn is_gone(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(2) | Some(3))
+}
+
+/// A folder on a fixed local drive (`C:\...`): only such a folder is handed to the folder picker
+/// as its start (a share or a removable drive that does not answer would freeze it; C46).
+/// Asks the drive type only, which reads nothing from the drive.
+pub fn local_fixed(path: &Path) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    drive_type(path) == Some(DRIVE_FIXED)
+}
+
+/// The type of the drive a `C:\...` path is on (GetDriveTypeW, which reads nothing from the
+/// drive); None for any other path.
+fn drive_type(path: &Path) -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let s = path.as_os_str().to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !matches!(b[2], b'\\' | b'/') {
+        return None;
+    }
+    let root: Vec<u16> = format!("{}:\\", b[0] as char).encode_utf16().chain(std::iter::once(0)).collect();
+    Some(unsafe { GetDriveTypeW(root.as_ptr()) })
+}
+
+/// `e`, asking about `path`, means a removable drive (a card reader, a DVD drive) with no disk
+/// in it: "not ready" from a drive that can be empty. Any other "not ready" is not this.
+pub fn no_media(path: &Path, e: &std::io::Error) -> bool {
+    no_media_on(drive_type(path), e)
+}
+
+fn no_media_on(drive: Option<u32>, e: &std::io::Error) -> bool {
+    const ERROR_NOT_READY: i32 = 21;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_CDROM: u32 = 5;
+    e.raw_os_error() == Some(ERROR_NOT_READY) && matches!(drive, Some(DRIVE_REMOVABLE | DRIVE_CDROM))
+}
+
+pub fn exists(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    unsafe { GetFileAttributesW(long(path).as_ptr()) != INVALID_FILE_ATTRIBUTES }
+}
+
+pub fn is_dir(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let a = unsafe { GetFileAttributesW(long(path).as_ptr()) };
+    a != INVALID_FILE_ATTRIBUTES && a & ATTR_DIRECTORY != 0
+}
+
+/// What folder `dir` names right now (a link on the way followed): its volume serial and 128-bit
+/// file id (FILE_ID_INFO). None when the volume has no stable ids (FAT, exFAT), either is zero,
+/// or it cannot be read: unknown, never "the same as" anything (RIN4-6).
+pub fn identity(dir: &Path) -> Option<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW};
+    const FILE_SUPPORTS_OPEN_BY_FILE_ID: u32 = 0x0100_0000;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
+    let h = f.as_raw_handle();
+    let mut flags = 0u32;
+    // SAFETY: an open handle; only the flags are asked for.
+    if unsafe { GetVolumeInformationByHandleW(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) } == 0
+        || flags & FILE_SUPPORTS_OPEN_BY_FILE_ID == 0
+    {
+        return None;
+    }
+    // SAFETY: a zeroed struct of the size given; the handle is open.
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandleEx(h, FileIdInfo, (&mut info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32) } == 0 {
+        return None;
+    }
+    let id = u128::from_le_bytes(info.FileId.Identifier);
+    (info.VolumeSerialNumber != 0 && id != 0).then_some((info.VolumeSerialNumber, id))
+}
+
+/// The serial number of the volume `dir` is on now, read from the nearest folder on its way up
+/// that opens (a folder gone from a drive still names that drive). Unlike `identity` it is there
+/// on FAT and exFAT too: another stick or card at the same letter has another serial (RVC3-3).
+/// Three things told apart (RVCD4-3): nothing on the way up opens (the drive away), one opens
+/// but its volume gives no serial (the call failed, or the serial is 0), or the serial.
+pub fn volume_serial(dir: &Path) -> Volume {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetVolumeInformationByHandleW};
+    let mut p = Some(dir);
+    while let Some(d) = p {
+        if let Ok(f) = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(d) {
+            let mut serial = 0u32;
+            // SAFETY: an open handle; only the serial is asked for.
+            let ok = unsafe { GetVolumeInformationByHandleW(f.as_raw_handle(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) } != 0;
+            return if ok && serial != 0 { Volume::Serial(serial) } else { Volume::NoSerial };
+        }
+        p = d.parent();
+    }
+    Volume::Unopened
+}
+
+/// Does folder `dir` open, a link or mount point on the way followed (`volume_serial`'s test)? One
+/// whose volume is away does not, though its entry may still read as a folder.
+pub fn opens(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
+    std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).is_ok()
+}
+
+/// What `volume_serial` found on the way up from a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Volume {
+    /// Nothing on the way up opens: the drive or share is away.
+    Unopened,
+    /// A folder opens, but its volume gives no serial (the call failed, or the serial is 0).
+    NoSerial,
+    Serial(u32),
+}
+
+impl Volume {
+    pub fn serial(self) -> Option<u32> {
+        match self {
+            Volume::Serial(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// Every entry of `dir` with its file id, which stays with the file through a rename: what
+/// recovery matches files by when the journal's log lost lines (a power cut). None when the
+/// volume has no stable ids (FAT and exFAT ids follow the directory entry) or `dir` cannot be read.
+pub fn ids(dir: &Path) -> Option<Vec<(String, u128)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    };
+    const FILE_SUPPORTS_OPEN_BY_FILE_ID: u32 = 0x0100_0000;
+    const ERROR_NO_MORE_FILES: i32 = 18;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
+    let h = f.as_raw_handle();
+    let mut flags = 0u32;
+    if unsafe { GetVolumeInformationByHandleW(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) } == 0
+        || flags & FILE_SUPPORTS_OPEN_BY_FILE_ID == 0
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut buf = vec![0u64; 8192]; // 64 KB, 8-aligned
+    loop {
+        if unsafe { GetFileInformationByHandleEx(h, FileIdExtdDirectoryInfo, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } == 0 {
+            return (std::io::Error::last_os_error().raw_os_error() == Some(ERROR_NO_MORE_FILES)).then_some(out);
+        }
+        if !id_records(&buf, &mut out) {
+            return None; // a record that does not fit: not read (unknown, as a refused listing)
+        }
+    }
+}
+
+/// One buffer of FILE_ID_EXTD_DIR_INFO records into `out`. Every record's header and name are
+/// checked to lie inside the buffer, at an 8-aligned offset, before they are read, and each next
+/// record to start past this one's name: a share that hands out a bad offset or name length
+/// makes it false, never a read outside the buffer (IN-VibeRename-3; the family's, as in
+/// VibeRepos `walk::parse`).
+fn id_records(buf: &[u64], out: &mut Vec<(String, u128)>) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ID_EXTD_DIR_INFO;
+    let size = buf.len() * 8;
+    let whole = std::mem::size_of::<FILE_ID_EXTD_DIR_INFO>();
+    let header = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    let base = buf.as_ptr() as *const u8;
+    let mut off = 0usize;
+    loop {
+        if !off.is_multiple_of(8) || off + whole > size {
+            return false;
+        }
+        // SAFETY: the whole record lies inside `buf` at an 8-aligned offset (checked above).
+        let (next, id, name_bytes) = unsafe {
+            let e = &*(base.add(off) as *const FILE_ID_EXTD_DIR_INFO);
+            (e.NextEntryOffset as usize, u128::from_le_bytes(e.FileId.Identifier), e.FileNameLength as usize)
+        };
+        if off + header + name_bytes > size || (next != 0 && next < header + name_bytes) {
+            return false;
+        }
+        // SAFETY: the name lies inside `buf` (checked above); u16 alignment holds (8-aligned
+        // record, even header offset).
+        let name = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(base.add(off + header) as *const u16, name_bytes / 2) });
+        if name != "." && name != ".." {
+            out.push((name, id));
+        }
+        if next == 0 {
+            return true;
+        }
+        off += next;
+    }
+}
+
+/// The name of the entry at `path` as stored (its case), or None when it is not there.
+pub fn real_name(path: &Path) -> Option<String> {
+    stat(path).ok().map(|f| f.name)
+}
+
+/// Not a Windows error: the journal's log could not be written, so no rename may follow.
+pub const NO_JOURNAL: u32 = 0xE000_0001;
+
+/// Why a rename failed, in words for the result list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameError {
+    pub code: u32,
+}
+
+impl RenameError {
+    /// The new name is taken (the only failure the executor answers by trying another name).
+    pub fn exists(&self) -> bool {
+        matches!(self.code, 80 | 183)
+    }
+
+    pub fn reason(&self) -> String {
+        match self.code {
+            80 | 183 => "the new name is taken by another file or folder".into(),
+            32 | 33 => "it is open in another program".into(),
+            5 => "access denied (a folder cannot be renamed while something inside it is open)".into(),
+            2 | 3 => "it is no longer there".into(),
+            19 => "the disk is write-protected".into(),
+            123 => "Windows refused the new name".into(),
+            206 => "the name or path is too long".into(),
+            NO_JOURNAL => "the journal could not be written, so the rename stopped".into(),
+            c => {
+                let e = std::io::Error::from_raw_os_error(c as i32).to_string();
+                // "Some message. (os error 1234)": keep the words, lower-case start, no dot.
+                let words = e.split(" (os error").next().unwrap_or(&e).trim_end_matches('.').to_string();
+                let mut ch = words.chars();
+                match ch.next() {
+                    Some(f) => f.to_lowercase().collect::<String>() + ch.as_str(),
+                    None => format!("error {c}"),
+                }
+            }
+        }
+    }
+}
+
+/// Rename `from` to `to` (same folder or not), never replacing anything that is there.
+pub fn rename(from: &Path, to: &Path) -> Result<(), RenameError> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let (a, b) = (long(from), long(to));
+    // No MOVEFILE_REPLACE_EXISTING, no MOVEFILE_COPY_ALLOWED: a rename, or nothing.
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 {
+        return Err(RenameError { code: unsafe { GetLastError() } });
+    }
+    Ok(())
+}
+
+/// FILETIME (UTC) to the local wall clock, as Explorer shows it.
+pub fn local_stamp(ft: u64) -> Option<Stamp> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    if ft == 0 {
+        return None;
+    }
+    unsafe {
+        let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&f, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return None;
+        }
+        Some(Stamp { year: local.wYear, month: local.wMonth as u8, day: local.wDay as u8, hour: local.wHour as u8, minute: local.wMinute as u8, second: local.wSecond as u8 })
+    }
+}
+
+/// The current time as FILETIME ticks.
+pub fn now_ft() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    since.as_nanos() as u64 / 100 + 116_444_736_000_000_000
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Explorer's order (StrCmpLogicalW: "file2" before "file10", case-blind). NUL-terminated input.
+/// Not a total order (`²1.jpg < 2a.jpg < 11.jpg < ²1.jpg`): never hand it to std's sorts, which
+/// may panic on such a comparator; sort by `natural_ranks` instead.
+pub fn natural(a: &[u16], b: &[u16]) -> Ordering {
+    use windows_sys::Win32::UI::Shell::StrCmpLogicalW;
+    unsafe { StrCmpLogicalW(a.as_ptr(), b.as_ptr()) }.cmp(&0)
+}
+
+/// Each name's place in Explorer's order (names `natural` calls equal share one), so the sorts
+/// that follow compare integers: a total order whatever StrCmpLogicalW says. The order comes from
+/// a stable bottom-up merge sort, which takes the right run only on `Less` and never indexes from
+/// a comparison, so an intransitive comparator gives some order, never a panic.
+pub fn natural_ranks(names: &[&[u16]]) -> Vec<u32> {
+    let n = names.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut buf = order.clone();
+    let mut w = 1;
+    while w < n {
+        let mut i = 0;
+        while i < n {
+            let (mid, end) = ((i + w).min(n), (i + 2 * w).min(n));
+            let (mut a, mut b, mut k) = (i, mid, i);
+            while a < mid && b < end {
+                if natural(names[order[b]], names[order[a]]) == Ordering::Less {
+                    buf[k] = order[b];
+                    b += 1;
+                } else {
+                    buf[k] = order[a];
+                    a += 1;
+                }
+                k += 1;
+            }
+            buf[k..k + mid - a].copy_from_slice(&order[a..mid]);
+            k += mid - a;
+            buf[k..end].copy_from_slice(&order[b..end]);
+            i = end;
+        }
+        std::mem::swap(&mut order, &mut buf);
+        w *= 2;
+    }
+    let mut rank = vec![0u32; n];
+    for k in 1..n {
+        rank[order[k]] = rank[order[k - 1]] + (natural(names[order[k - 1]], names[order[k]]) != Ordering::Equal) as u32;
+    }
+    rank
+}

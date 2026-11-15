@@ -1,0 +1,428 @@
+// The preview: what is listed, how (files / folders / both, the filter, the order), and each
+// item's current name, new name and status. A virtualized list: 20 000 rows cost what 30 do.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Type, Icons, Icon, Button, ButtonKind, IconButton, Segmented, Select, TipArea, ProgressBar, Field } from "@vibeware";
+import { PreviewRow } from "types.slint";
+import { AppIcons, RowCheck } from "parts.slint";
+
+component ItemRow inherits Rectangle {
+    in property <PreviewRow> item;
+    in property <bool> focused;
+    callback pressed(bool, bool);
+    callback check();
+
+    height: Theme.row-h;
+    // One accessibility node per row (the texts inside are not nodes of their own).
+    accessible-role: list-item;
+    accessible-label: root.item.folder + root.item.name;
+    accessible-description: root.item.new-head + root.item.new-mid + root.item.new-tail + ", " + root.item.status-text + (root.item.hint != "" ? ": " + root.item.hint : "");
+    accessible-checkable: true;
+    accessible-checked: root.item.included;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.item.selected;
+    accessible-action-default => { root.check(); }
+
+    property <color> status-ink: root.item.status == 0 ? Theme.ok
+        : root.item.status == 2 || root.item.status == 3 ? Theme.danger
+        : root.item.status == 5 ? Theme.warn
+        : Theme.ink-3;
+    property <bool> dim: !root.item.included;
+
+    background: root.item.selected ? Theme.accent-soft : tip.has-hover ? Theme.surface-2 : transparent;
+    border-width: root.item.cursor && root.focused ? 1px : 0;
+    border-color: Theme.accent;
+    if root.item.selected: Rectangle {
+        x: 0;
+        width: 2px;
+        background: Theme.accent;
+    }
+    tip := TipArea {
+        tooltip: root.item.hint;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.pressed(e.modifiers.control, e.modifiers.shift);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            RowCheck {
+                checked: root.item.included;
+                hot: check-area.has-hover;
+                check-area := TouchArea {
+                    // A larger target than the box itself.
+                    x: -6px;
+                    y: -6px;
+                    width: parent.width + 12px;
+                    height: parent.height + 12px;
+                    clicked => { root.check(); }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                path: root.item.is-link ? Icons.link : root.item.is-dir ? Icons.folder : Icons.file;
+                tint: root.dim ? Theme.ink-3.with-alpha(0.6) : root.item.is-dir ? Theme.accent : Theme.ink-3;
+            }
+        }
+        // Current name, with the folder it is in when the list spans folders. Both name
+        // columns take half of the room whatever their text (and so do the heads).
+        Rectangle {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            clip: true;
+            HorizontalLayout {
+                alignment: start;
+                if root.item.folder != "": Text {
+                    text: root.item.folder;
+                    accessible-role: none;
+                    color: Theme.ink-3;
+                    font-size: Type.small;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.item.name;
+                    accessible-role: none;
+                    overflow: elide;
+                    color: root.dim ? Theme.ink-3 : Theme.ink;
+                    font-size: Type.small;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        // New name: what stays plain, what changes in signal blue.
+        Rectangle {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            clip: true;
+            HorizontalLayout {
+                alignment: start;
+                if root.item.new-head != "": Text {
+                    text: root.item.new-head;
+                    overflow: elide;
+                    accessible-role: none;
+                    color: root.dim || root.item.status == 1 ? Theme.ink-3 : Theme.ink;
+                    font-size: Type.small;
+                    vertical-alignment: center;
+                }
+                if root.item.new-mid != "": Text {
+                    text: root.item.new-mid;
+                    overflow: elide;
+                    accessible-role: none;
+                    color: root.item.status == 2 || root.item.status == 3 ? Theme.danger-text : Theme.accent;
+                    font-size: Type.small;
+                    font-weight: Type.strong;
+                    vertical-alignment: center;
+                }
+                if root.item.new-tail != "": Text {
+                    text: root.item.new-tail;
+                    accessible-role: none;
+                    overflow: elide;
+                    color: root.dim ? Theme.ink-3 : Theme.ink;
+                    font-size: Type.small;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: root.item.status-text;
+            accessible-role: none;
+            width: 84px;
+            font-family: Type.mono;
+            font-size: Type.small;
+            color: Theme.as-text(root.status-ink);
+            vertical-alignment: center;
+        }
+    }
+}
+
+component Head inherits Text {
+    font-family: Type.mono;
+    font-size: Type.small;
+    color: Theme.ink-3;
+    vertical-alignment: center;
+    accessible-role: none;
+}
+
+export component PreviewTable inherits Rectangle {
+    in property <[PreviewRow]> rows;
+    in property <int> what;
+    in property <string> filter;
+    in property <int> sort-key;
+    in property <bool> sort-asc;
+    // 0 none, 1 some, 2 all of the shown rows included.
+    in property <int> all-state;
+    in property <bool> has-source;
+    in property <bool> loading;
+    in property <string> empty-text;
+    in property <string> error-text;
+    // 0..1 while renaming, below 0 for nothing.
+    in property <float> progress: -2;
+    in property <int> cursor-index: -1;
+    in property <int> scroll-seq;
+    in property <bool> drop-hover;
+    in property <bool> inert;
+    callback what-picked(int);
+    callback filter-edited(string);
+    callback sort-picked(int);
+    callback sort-flipped();
+    callback all-clicked();
+    callback row-pressed(int, bool, bool);
+    callback row-check(int);
+    // text, ctrl, shift, rows per page
+    callback list-key(string, bool, bool, int) -> bool;
+    callback browse();
+
+    public function close-popups() {
+        sort-select.close();
+    }
+    public function focus-list() {
+        list-focus.focus();
+    }
+
+    function scroll-to-cursor() {
+        if (root.cursor-index >= 0) {
+            let top = root.cursor-index * Theme.row-h;
+            if (top < -list.content-y) {
+                list.content-y = -top;
+            } else if (top + Theme.row-h > -list.content-y + list.visible-height) {
+                list.content-y = -(top + Theme.row-h - list.visible-height);
+            }
+        }
+    }
+
+    // A scroll in the `changed` handler lands before layout (End left the last row half out
+    // of sight): run it from a 1 ms timer, twice (one pass was measured not to be enough).
+    property <int> scroll-passes;
+    scroll-later := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            root.scroll-to-cursor();
+            root.scroll-passes += 1;
+            if (root.scroll-passes >= 2) {
+                self.running = false;
+            }
+        }
+    }
+
+    changed scroll-seq => {
+        root.scroll-passes = 0;
+        scroll-later.running = true;
+    }
+
+    background: Theme.surface;
+    accessible-role: groupbox;
+    accessible-label: "Preview";
+
+    VerticalLayout {
+        // The list's own bar: what is listed and in which order.
+        Rectangle {
+            height: 40px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Segmented {
+                        label: "List";
+                        options: ["Files", "Folders", "Both"];
+                        selected: root.what;
+                        controlled: true;
+                        inert: root.inert;
+                        changed(i) => { root.what-picked(i); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    filter-field := Field {
+                        label: "FILTER";
+                        a11y-name: "Filter";
+                        placeholder: "*.jpg; *.png";
+                        mono: true;
+                        preferred-width: 200px;
+                        max-width: 200px;
+                        text: root.filter;
+                        inert: root.inert;
+                        edited(t) => { root.filter-edited(t); }
+                        accepted => { list-focus.focus(); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: "Sort by";
+                    color: Theme.ink-3;
+                    font-size: Type.small;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    sort-select := Select {
+                        label: "Sort by";
+                        options: ["Name", "Date modified", "Date taken", "Size", "Extension"];
+                        selected: root.sort-key;
+                        controlled: true;
+                        inert: root.inert;
+                        width: 140px;
+                        changed(i) => { root.sort-picked(i); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: root.sort-asc ? AppIcons.sort-asc : AppIcons.sort-desc;
+                        label: root.sort-asc ? "Ascending" : "Descending";
+                        tooltip: root.sort-asc ? "Ascending (click for descending)" : "Descending (click for ascending)";
+                        inert: root.inert;
+                        clicked => { root.sort-flipped(); }
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+            if root.progress > -1.5: ProgressBar {
+                y: parent.height - 3px;
+                width: parent.width;
+                value: root.progress;
+            }
+        }
+
+        // Column heads.
+        Rectangle {
+            height: 24px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 14px;
+                        height: 14px;
+                        accessible-role: checkbox;
+                        accessible-label: "Include all";
+                        accessible-checkable: true;
+                        accessible-checked: root.all-state == 2;
+                        accessible-action-default => { root.all-clicked(); }
+                        RowCheck {
+                            checked: root.all-state == 2;
+                            partial: root.all-state == 1;
+                            hot: all-area.has-hover;
+                        }
+                        all-area := TouchArea {
+                            x: -6px;
+                            y: -6px;
+                            width: parent.width + 12px;
+                            height: parent.height + 12px;
+                            enabled: !root.inert;
+                            clicked => { root.all-clicked(); }
+                        }
+                    }
+                }
+                Rectangle { width: 16px; }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    Head { x: 0; text: "CURRENT NAME"; }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    Head { x: 0; text: "NEW NAME"; }
+                }
+                Head { text: "STATUS"; width: 84px; }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        }
+
+        // The rows.
+        Rectangle {
+            vertical-stretch: 1;
+            list-focus := FocusScope {
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Items";
+                focus-on-tab-navigation: !root.inert;
+                key-pressed(e) => {
+                    if (root.list-key(e.text, e.modifiers.control, e.modifiers.shift, Math.max(1, Math.floor(list.visible-height / Theme.row-h) - 1))) {
+                        return accept;
+                    }
+                    reject
+                }
+                list := ListView {
+                    for r[i] in root.rows: ItemRow {
+                        item: r;
+                        focused: list-focus.has-focus;
+                        pressed(ctrl, shift) => {
+                            list-focus.focus();
+                            root.row-pressed(i, ctrl, shift);
+                        }
+                        check => { root.row-check(i); }
+                    }
+                }
+                Rectangle {
+                    border-width: list-focus.has-focus ? 1px : 0;
+                    border-color: Theme.focus.with-alpha(0.35);
+                }
+            }
+
+            if !root.has-source && !root.loading: VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                HorizontalLayout {
+                    alignment: center;
+                    Icon { path: Icons.folder-open; tint: Theme.ink-3; }
+                }
+                Text {
+                    text: root.error-text != "" ? root.error-text : "Pick a folder or drop files here";
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    min-height: self.preferred-height; // in an `if` row (Slint 1.18.1 measures it as one line)
+                    color: root.error-text != "" ? Theme.danger-text : Theme.ink-3;
+                    font-size: Type.small;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    Button { text: "Browse"; icon: Icons.folder; kind: ButtonKind.primary; inert: root.inert; clicked => { root.browse(); } }
+                }
+            }
+            if root.loading: Text {
+                text: "Reading…";
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                color: Theme.ink-3;
+                font-size: Type.small;
+            }
+            if root.has-source && !root.loading && root.rows.length == 0: Text {
+                text: root.empty-text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                color: Theme.ink-3;
+                font-size: Type.small;
+            }
+            if root.drop-hover: Rectangle {
+                border-width: 2px;
+                border-color: Theme.accent;
+                background: Theme.accent-soft;
+                Text {
+                    text: "Drop to rename these";
+                    color: Theme.accent;
+                    font-size: Type.body;
+                    font-weight: Type.strong;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

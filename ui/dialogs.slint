@@ -1,0 +1,206 @@
+// VibeRename's dialogs: Options, History, a preset's name, and the interrupted-rename question.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Type, Icons, Icon, Button, ButtonKind, Checkbox, Dialog, Field, TipArea } from "@vibeware";
+import { HistoryRow } from "types.slint";
+
+export component OptionsDialog {
+    in property <bool> show-hidden;
+    callback show-hidden-toggled(bool);
+    callback closed();
+    callback opening();
+    Dialog {
+        width: root.width;
+        height: root.height;
+        title: "Options";
+        dialog-width: 380px;
+        scrim-cancels: true;
+        opening => { root.opening(); }
+        cancelled => { root.closed(); }
+        accepted => { root.closed(); }
+        Checkbox {
+            text: "Show hidden and system files";
+            checked: root.show-hidden;
+            controlled: true;
+            toggled(v) => { root.show-hidden-toggled(v); }
+        }
+        Text {
+            text: "Off: hidden and system items are not listed and their folders are not gone into. Their names still count: a new name never takes one.";
+            wrap: word-wrap;
+            font-size: Type.small;
+            color: Theme.ink-3;
+        }
+        HorizontalLayout {
+            alignment: end;
+            Button { text: "Close"; kind: ButtonKind.primary; clicked => { root.closed(); } }
+        }
+    }
+}
+
+component HistoryLine inherits Rectangle {
+    in property <HistoryRow> entry;
+    callback undo();
+    height: 40px;
+    accessible-role: list-item;
+    accessible-label: root.entry.time + ", " + root.entry.folder;
+    accessible-description: root.entry.count + (root.entry.state != "" ? ", " + root.entry.state + ". " + root.entry.why : "");
+    HorizontalLayout {
+        padding-left: 4px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.entry.folder; overflow: elide; font-family: Type.mono; font-size: Type.small; color: Theme.ink; accessible-role: none; }
+            Text { text: root.entry.time + "  ·  " + root.entry.count; font-size: Type.small; color: Theme.ink-3; accessible-role: none; }
+        }
+        // In place of the Undo button: its state, with the same tooltip (why it cannot be undone,
+        // and the last known names of items given up on: RVC5-5).
+        if root.entry.state != "": Text {
+            text: root.entry.state;
+            font-size: Type.small;
+            color: Theme.ink-3;
+            vertical-alignment: center;
+            accessible-role: none;
+            TipArea { tooltip: root.entry.why; }
+        }
+        if root.entry.state == "": VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Undo";
+                label: "Undo " + root.entry.time;
+                kind: ButtonKind.secondary;
+                enabled: root.entry.can-undo;
+                tooltip: root.entry.why;
+                clicked => { root.undo(); }
+            }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+}
+
+export component HistoryDialog {
+    in property <[HistoryRow]> rows;
+    callback undo(int);
+    callback closed();
+    callback opening();
+    Dialog {
+        width: root.width;
+        height: root.height;
+        title: "History";
+        dialog-width: 560px;
+        scrim-cancels: true;
+        enter-accepts: false;
+        opening => { root.opening(); }
+        cancelled => { root.closed(); }
+        if root.rows.length == 0: Text {
+            text: "Nothing renamed yet. The last 20 renames are kept here, each one undoable.";
+            wrap: word-wrap;
+            min-height: self.preferred-height; // shown through `if` (Slint 1.18.1 measures it as one line)
+            font-size: Type.small;
+            color: Theme.ink-3;
+        }
+        if root.rows.length > 0: ScrollView {
+            height: Math.min(root.rows.length * 40px, Math.max(120px, root.height - 220px));
+            vertical-stretch: 0;
+            VerticalLayout {
+                for r[i] in root.rows: HistoryLine {
+                    entry: r;
+                    undo => { root.undo(i); }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            Button { text: "Close"; kind: ButtonKind.primary; clicked => { root.closed(); } }
+        }
+    }
+}
+
+// The preset's name: Save takes it (Enter too), Cancel or Escape leaves.
+export component PromptDialog {
+    in property <string> title;
+    in property <string> label;
+    in property <string> ok-text: "Save";
+    in-out property <string> typed;
+    callback accepted(string);
+    callback cancelled();
+    callback opening();
+    Dialog {
+        width: root.width;
+        height: root.height;
+        title: root.title;
+        dialog-width: 380px;
+        opening => { root.opening(); }
+        cancelled => { root.cancelled(); }
+        accepted => { root.accepted(root.typed); }
+        Text {
+            text: root.label;
+            wrap: word-wrap;
+            font-size: Type.small;
+            color: Theme.ink-2;
+        }
+        name-field := Field {
+            text <=> root.typed;
+            a11y-name: root.label;
+            placeholder: "Name";
+            accepted(t) => { root.accepted(t); }
+            init => {
+                self.focus-input();
+                self.select-range(0, 100000);
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button { text: "Cancel"; kind: ButtonKind.ghost; clicked => { root.cancelled(); } }
+            Button { text: root.ok-text; kind: ButtonKind.primary; enabled: root.typed != ""; clicked => { root.accepted(root.typed); } }
+        }
+    }
+}
+
+// Found on start: a rename (or an undo) that never finished. Nothing happens until the user
+// picks; Later keeps the journal for the next start. One kept unfinished for items a recovery
+// could not reach also offers Give up (`can-give-up`; the body says what that means).
+export component RecoveryDialog {
+    in property <string> body;
+    in property <string> finish-text: "Finish";
+    in property <bool> can-give-up;
+    callback finish();
+    callback roll-back();
+    callback later();
+    callback give-up();
+    callback opening();
+    Dialog {
+        width: root.width;
+        height: root.height;
+        title: "A rename was interrupted";
+        dialog-width: 460px;
+        enter-accepts: false;
+        opening => { root.opening(); }
+        cancelled => { root.later(); }
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 2px;
+                Icon { path: Icons.alert; tint: Theme.warn; }
+            }
+            Text {
+                text: root.body;
+                wrap: word-wrap;
+                font-size: Type.body;
+                color: Theme.ink-2;
+                horizontal-stretch: 1;
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button { text: "Later"; kind: ButtonKind.ghost; clicked => { root.later(); } }
+            if root.can-give-up: Button { text: "Give up"; kind: ButtonKind.secondary; clicked => { root.give-up(); } }
+            Button { text: "Roll back"; kind: ButtonKind.secondary; clicked => { root.roll-back(); } }
+            Button { text: root.finish-text; kind: ButtonKind.primary; clicked => { root.finish(); } }
+        }
+    }
+}

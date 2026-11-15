@@ -1,0 +1,229 @@
+//! A small JSON file the app remembers things in (theme, window choices, recent entries).
+//! Missing or garbled means defaults, but a garbled file is never written over: the first write
+//! keeps it aside as `prefs.json.broken` (replacing an older copy; VibeBackup BA-3), and the
+//! window says so. A file that is there but cannot be read right now is never overwritten.
+//!
+//! The window's changes are kept as changes, not as a merged value (the family prefs fix,
+//! VibeTrace R2-TRACE-1): every write reads the file afresh and puts the unwritten changes onto
+//! what it read, in order, so another instance's prefs stay, even when this window started on
+//! defaults because the file could not be read then ("blind", C43). A change is this window's
+//! delta (`Merge`: each changed field, presets one by one), so it never carries the window's
+//! other fields over another instance's. The UI thread never reads the file after start (C45):
+//! `change` hands the change over and a thread writes it. Writes are whole or not at all.
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// One change of this window's to the prefs, applied onto the newest prefs right before each
+/// write (until it is written).
+pub type Change<T> = Arc<dyn Fn(&mut T) + Send + Sync>;
+
+/// How a window's change goes onto the file as it is now.
+pub trait Merge {
+    /// Onto `latest`, what changed from `before` to `own`.
+    fn merge(latest: &mut Self, own: &Self, before: &Self);
+}
+
+/// The change from `before` to `own` (this window's prefs at its previous change and now): only
+/// what differs goes onto the file, so it is an absolute setter, never a toggle, and re-applying
+/// it onto a fresh read gives the same result.
+pub fn changed<T: Merge + Send + Sync + 'static>(own: T, before: T) -> Change<T> {
+    Arc::new(move |latest: &mut T| T::merge(latest, &own, &before))
+}
+
+pub struct Store<T> {
+    path: PathBuf,
+    /// This window's changes that are not in the file yet, oldest first.
+    changes: Arc<Mutex<Vec<Change<T>>>>,
+    /// This window's prefs as last loaded or written: what the changes go onto when the file is
+    /// missing or garbled.
+    own: Arc<Mutex<T>>,
+    write: Arc<Mutex<()>>,
+    /// `load` found the file garbled (told at start; the first write keeps it aside).
+    broken: Arc<AtomicBool>,
+    /// `load` could not read the file (it is there): nothing known of it yet.
+    blind: Arc<AtomicBool>,
+    /// A garbled file was kept aside and the good one not written yet.
+    aside: Arc<AtomicBool>,
+    /// A garbled file found after start was kept aside and replaced: told at the next change.
+    kept_aside: Arc<AtomicBool>,
+}
+
+impl<T> Clone for Store<T> {
+    fn clone(&self) -> Self {
+        Store {
+            path: self.path.clone(),
+            changes: self.changes.clone(),
+            own: self.own.clone(),
+            write: self.write.clone(),
+            broken: self.broken.clone(),
+            blind: self.blind.clone(),
+            aside: self.aside.clone(),
+            kept_aside: self.kept_aside.clone(),
+        }
+    }
+}
+
+/// A lock that a panic elsewhere does not turn into a second one (the test rigs flush in Drop,
+/// also while a failed test unwinds).
+fn lock<X>(m: &Mutex<X>) -> MutexGuard<'_, X> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where a garbled file is kept: `prefs.json.broken`.
+pub fn broken_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".broken");
+    path.with_file_name(name)
+}
+
+/// Defaults when the file is missing or garbled; an error when it is there but unreadable now.
+pub fn read<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(serde_json::from_str(&t).unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::InvalidData => Ok(T::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whole or not at all: a crash or a power cut mid-write leaves the old file. The temp file sits
+/// beside the target and is this process's own (named by its id, and made create-new), so
+/// neither a second instance writing at the same moment nor a file of the user's that happens to
+/// have its name is ever written into or removed: a name already taken moves on to the next.
+/// It is on the disk (`sync_all`, FlushFileBuffers) before it takes the name, so a power cut
+/// right after cannot leave the name on zeros (FS10), and it is removed on every error. std's
+/// rename replaces with POSIX semantics on NTFS: a reader holding the file open (another
+/// instance, a scanner) does not block it, where MoveFileExW is refused. The new file takes the
+/// folder's attributes and ACL, as before.
+pub fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let pid = std::process::id();
+    let mut n = 0;
+    let (tmp, mut file) = loop {
+        let tmp = path.with_extension(if n == 0 { format!("{pid}.tmp") } else { format!("{pid}-{n}.tmp") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 20 => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let r = file.write_all(body).and_then(|_| file.sync_all());
+    drop(file);
+    let r = r.and_then(|_| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T> {
+    pub fn new(path: PathBuf) -> Store<T> {
+        Store {
+            path,
+            changes: Default::default(),
+            own: Default::default(),
+            write: Default::default(),
+            broken: Default::default(),
+            blind: Default::default(),
+            aside: Default::default(),
+            kept_aside: Default::default(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The prefs at start: defaults when missing, garbled (noted, `broken`) or unreadable now
+    /// (noted, `blind`). Reads only.
+    pub fn load(&self) -> T {
+        let r = std::fs::read(&self.path);
+        self.blind.store(matches!(&r, Err(e) if e.kind() != std::io::ErrorKind::NotFound), Ordering::Relaxed);
+        let v = match r {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {
+                self.broken.store(true, Ordering::Relaxed);
+                T::default()
+            }),
+            Err(_) => T::default(),
+        };
+        *lock(&self.own) = v.clone();
+        v
+    }
+
+    /// `load` found the file garbled (the window tells the user).
+    pub fn broken(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
+    }
+
+    /// `load` could not read the file, and no write has read it since.
+    pub fn blind(&self) -> bool {
+        self.blind.load(Ordering::Relaxed)
+    }
+
+    /// Whether a garbled file found after start was kept aside and this window's prefs written in
+    /// its place since this was last asked: the window tells the user once.
+    pub fn take_kept_aside(&self) -> bool {
+        self.kept_aside.swap(false, Ordering::Relaxed)
+    }
+
+    /// One change of this window's: kept until it is in the file. Nothing is read here (the UI
+    /// thread calls it): a thread writes it (`flush`; exit flushes the last one).
+    pub fn change(&self, f: Change<T>) {
+        lock(&self.changes).push(f);
+        let me = self.clone();
+        std::thread::spawn(move || me.flush());
+    }
+
+    /// Write the unwritten changes: read the file afresh, put every change onto it in order,
+    /// write the result, and only then forget them. While the file cannot be read nothing is
+    /// written and the changes wait for the next write (one still waiting at exit is lost: never
+    /// this window's defaults over a file it could not read). A garbled file is kept aside first
+    /// (never written over), and a garbled or missing one is replaced by this window's own prefs
+    /// with the changes.
+    pub fn flush(&self) {
+        let _w = lock(&self.write);
+        let n = lock(&self.changes).len();
+        if n == 0 {
+            return;
+        }
+        let base = match std::fs::read(&self.path) {
+            Ok(b) => match serde_json::from_slice::<T>(&b) {
+                Ok(v) => {
+                    // Mended since start: a later garbling is news again.
+                    self.broken.store(false, Ordering::Relaxed);
+                    Some(v)
+                }
+                // Garbled: kept aside (replacing an older copy), never written over.
+                Err(_) if std::fs::rename(&self.path, broken_path(&self.path)).is_ok() => {
+                    self.aside.store(true, Ordering::Relaxed);                    Some(lock(&self.own).clone())
+                }
+                Err(_) => None,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(lock(&self.own).clone()),
+            // There but unreadable now (locked, denied, a share's hiccup): never written.
+            Err(_) => None,
+        };
+        let Some(mut v) = base else { return };
+        self.blind.store(false, Ordering::Relaxed);
+        let todo: Vec<Change<T>> = lock(&self.changes)[..n].to_vec();
+        for f in &todo {
+            f(&mut v);
+        }
+        let ok = serde_json::to_vec_pretty(&v).map(|b| write_atomic(&self.path, &b).is_ok()).unwrap_or(false);
+        if ok {
+            lock(&self.changes).drain(..n);
+            *lock(&self.own) = v;
+            // Kept aside and replaced: now it is true to say so. Start already said so for the
+            // file garbled then.
+            if self.aside.swap(false, Ordering::Relaxed) && !self.broken.swap(false, Ordering::Relaxed) {
+                self.kept_aside.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}

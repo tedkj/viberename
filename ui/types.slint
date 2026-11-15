@@ -1,0 +1,52 @@
+// The data the window shows, as Rust hands it over. Rust owns every decision; these only carry.
+
+// One step card. The slots mean different things per kind (controller::step_row has the table):
+// t1..t4 text fields, o1/o2 choices, f1..f4 checkboxes.
+export struct StepRow {
+    kind: int,
+    title: string,
+    enabled: bool,
+    scope: int,
+    fixed-scope: bool,
+    t1: string,
+    t2: string,
+    t3: string,
+    t4: string,
+    o1: int,
+    o2: int,
+    f1: bool,
+    f2: bool,
+    f3: bool,
+    f4: bool,
+    // Why the step does nothing (bad regex, bad number), and which text slot is to blame (1-4).
+    error: string,
+    bad: int,
+    first: bool,
+    last: bool,
+}
+
+// status: 0 ok, 1 unchanged, 2 conflict, 3 invalid, 4 left out, 5 ok without a date taken.
+export struct PreviewRow {
+    included: bool,
+    folder: string,
+    name: string,
+    new-head: string,
+    new-mid: string,
+    new-tail: string,
+    status: int,
+    status-text: string,
+    hint: string,
+    is-dir: bool,
+    is-link: bool,
+    selected: bool,
+    cursor: bool,
+}
+
+export struct HistoryRow {
+    time: string,
+    folder: string,
+    count: string,
+    state: string,
+    can-undo: bool,
+    why: string,
+}
