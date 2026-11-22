@@ -10,7 +10,7 @@
 //! fails (locked, access denied, its new name taken since the preview) fails alone, and leaves
 //! nothing in a temporary name: whatever was parked for it goes back to its old name.
 
-use crate::check::{self, fold};
+use crate::names::{self, fold};
 use crate::fsx::{self, RenameError};
 use crate::plan::{self, Move, Plan};
 use serde::{Deserialize, Serialize};
@@ -575,8 +575,8 @@ impl Sink for Log {
 /// so an old name may be one of those; one with a separator, a drive or stream colon, a control
 /// character, `.`, `..` or nothing at all is no name (IN-VibeRename-1).
 pub fn journal_name(n: &str) -> bool {
-    use crate::check::Problem;
-    n != "." && n != ".." && matches!(check::name_problem(n), None | Some(Problem::TrailingDot | Problem::TrailingSpace | Problem::Reserved(_)))
+    use crate::names::Problem;
+    n != "." && n != ".." && matches!(names::name_problem(n), None | Some(Problem::TrailingDot | Problem::TrailingSpace | Problem::Reserved(_)))
 }
 
 /// A batch from the journal that the app could have written: the id of its file, one `at` (and
@@ -622,14 +622,14 @@ pub fn sound(b: &Batch, id: &str) -> bool {
             plain(&it.dir)
                 && journal_name(&it.from)
                 && (it.id.is_some() || !reserved(&it.from))
-                && (it.to == it.from || check::name_problem(&it.to).is_none())
-                && it.temp.as_deref().is_none_or(|t| check::name_problem(t).is_none())
+                && (it.to == it.from || names::name_problem(&it.to).is_none())
+                && it.temp.as_deref().is_none_or(|t| names::name_problem(t).is_none())
         })
 }
 
 /// A device name (`CON`, `NUL`, `COM1`, `aux.c`): one a plain path reaches as the device.
 fn reserved(n: &str) -> bool {
-    matches!(check::name_problem(n), Some(check::Problem::Reserved(_)))
+    matches!(names::name_problem(n), Some(names::Problem::Reserved(_)))
 }
 
 /// A full path without `.` or `..`.

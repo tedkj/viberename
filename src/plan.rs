@@ -9,7 +9,7 @@
 //! - The executor runs a folder in three phases: into temporary names, the direct renames, out of
 //!   the temporary names. See `apply`.
 
-use crate::check::{MAX_NAME, fold};
+use crate::names::{MAX_NAME, fold};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 

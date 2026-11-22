@@ -4,11 +4,11 @@
 //! window tests drain it themselves (`settle`).
 
 use crate::apply::{self, Journal, Report, Summary};
-use crate::install::{Dot, Fetched, Local, Release, Rows};
+use crate::check::{Dot, Fetched, Local, Release, Rows};
 use crate::preview::{Job, Preview, Status, Worker};
 use crate::rules::{self, At, CaseMode, Compiled, DateSource, ExtMode, Place, RemoveMode, Rule, Scope, Spaces, Step};
 use crate::scan::{self, Listing, Source, SortKey, ViewOpts, What};
-use crate::{AppWindow, CheckDot, CheckRow, HistoryRow, Preset, Prefs, PreviewRow, StepRow, Theme, ToastItem, ToastKind, check::fold, check::shown, fsx, prefs};
+use crate::{AppWindow, CheckDot, CheckRow, HistoryRow, Preset, Prefs, PreviewRow, StepRow, Theme, ToastItem, ToastKind, names::fold, names::shown, fsx, prefs};
 use slint::platform::Key;
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
@@ -648,7 +648,7 @@ impl App {
         on!(on_toast_dismissed, |a, id: i32| a.dismiss_toast(id));
         on!(on_dialogs_closed, |a| a.dialogs_closed());
         on!(on_check_install, |a| a.check_install());
-        on!(on_open_site, |a| (a.open_url)(crate::install::SITE));
+        on!(on_open_site, |a| (a.open_url)(crate::check::SITE));
         on!(on_folder_accepted, |a, t: SharedString| a.folder_typed(&t));
         on!(on_browse, |a| a.browse());
         on!(on_subfolders_toggled, |a, v: bool| a.set_subfolders(v));
@@ -2147,10 +2147,10 @@ impl App {
             let local = inspect(&installed);
             // The exe updated or replaced under this one while it ran: nothing to compare (FED3).
             let rows = if local.replaced {
-                crate::install::replaced_rows(&release, &local)
+                crate::check::replaced_rows(&release, &local)
             } else {
-                let fetched = fetch_within(fetch, crate::install::list_path(release.app), release.wait);
-                crate::install::rows(&release, &local, fetched)
+                let fetched = fetch_within(fetch, crate::check::list_path(release.app), release.wait);
+                crate::check::rows(&release, &local, fetched)
             };
             let _ = tx.send((seq, rows));
         });

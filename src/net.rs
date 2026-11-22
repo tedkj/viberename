@@ -1,8 +1,8 @@
 //! The app's one way online: About's "Check this install" fetches the signed release list, and
 //! only when the button is pressed. WinHTTP (Windows' own, through windows-sys): HTTPS only, to
-//! `install::HOST` only, port 443, TLS 1.2 or newer, redirects off, the system's proxy settings,
-//! short timeouts for each step and `install::FETCH_DEADLINE` for the whole fetch, at most
-//! `install::LIST_CAP` bytes per file. Every setting must take, or nothing is fetched (review
+//! `check::HOST` only, port 443, TLS 1.2 or newer, redirects off, the system's proxy settings,
+//! short timeouts for each step and `check::FETCH_DEADLINE` for the whole fetch, at most
+//! `check::LIST_CAP` bytes per file. Every setting must take, or nothing is fetched (review
 //! RAB-3). What comes back is checked elsewhere (`install`): its minisign signature first, then
 //! its contents.
 //!
@@ -15,10 +15,10 @@
 //! press, after `main`'s SetDefaultDllDirectories, from System32 only.
 
 use std::time::Instant;
-use viberename::install::{Fetched, HOST, fetch_budget, http_status, read_size, valid_list_path};
+use viberename::check::{Fetched, HOST, fetch_budget, http_status, read_size, valid_list_path};
 use windows_sys::Win32::Networking::WinHttp::*;
 
-/// The release list at `path` on HOST, then its `.minisig` (`path` as `install::list_path` makes
+/// The release list at `path` on HOST, then its `.minisig` (`path` as `check::list_path` makes
 /// it; anything else is refused without a request). Blocking: the check's worker calls it, and
 /// waits for it at most FETCH_DEADLINE.
 pub fn fetch_release_list(path: &str) -> Fetched {

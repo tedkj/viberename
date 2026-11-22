@@ -10,7 +10,7 @@
 //! call, and the state's close and the leaf (review RAB-1, RRAB-2): a test that dropped the cache-only
 //! flag could go online, so it is never run that way.
 
-use crate::install::{File, Hash, Local, Sig, Signer};
+use crate::check::{File, Hash, Local, Sig, Signer};
 use std::path::Path;
 
 /// This copy's files: the exe at `exe` (`own_exe`) and, when installed, `uninstall.exe` beside
@@ -20,9 +20,9 @@ use std::path::Path;
 /// it (review RVD7). The identity is read again after the files are hashed: an install that lands
 /// while they are read is a replacement too, never damaged files.
 pub fn inspect_from(started: Option<(u32, u64)>, exe: &Path, installed: bool) -> Local {
-    let mut files = vec![(crate::install::EXE, exe.to_path_buf())];
+    let mut files = vec![(crate::check::EXE, exe.to_path_buf())];
     if installed && let Some(dir) = exe.parent() {
-        files.push((crate::install::UNINSTALLER, dir.join(crate::install::UNINSTALLER)));
+        files.push((crate::check::UNINSTALLER, dir.join(crate::check::UNINSTALLER)));
     }
     let before = identity(exe);
     let files = files.into_iter().map(|(name, path)| File { name: name.into(), sig: signature(&path), hash: sha256_file(&path) }).collect();

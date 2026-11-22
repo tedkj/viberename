@@ -2,7 +2,7 @@
 //! dropped on the window, plus every other name in those folders (a new name must not take
 //! one of them). Then the view of it: files, folders or both, the wildcard filter, the order.
 
-use crate::check::fold;
+use crate::names::fold;
 use crate::exif;
 use crate::fsx::{self, Found};
 use crate::rules::Stamp;

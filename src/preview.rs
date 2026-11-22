@@ -3,7 +3,7 @@
 //! own thread: the newest request replaces any waiting one and aborts one under way, so typing
 //! into a step with 20 000 files loaded never waits for an outdated preview.
 
-use crate::check::{self, Slot};
+use crate::names::{self, Slot};
 use crate::fsx;
 use crate::rules::{self, Compiled, Counter, Facts, Stamp};
 use crate::scan::{self, Listing, ViewOpts};
@@ -203,9 +203,9 @@ pub fn compute(job: &Job, order: &[u32], cancelled: &dyn Fn() -> bool) -> Option
             (Status::Unchanged, String::new())
         } else if en.lossy {
             (Status::Invalid, "This name holds a character VibeRename cannot read; rename it in Explorer".into())
-        } else if let Some(p) = check::name_problem(&r.new) {
+        } else if let Some(p) = names::name_problem(&r.new) {
             (Status::Invalid, p.hint())
-        } else if let Some(p) = check::path_problem(folder_len[en.folder as usize] + 1 + utf16(&r.new)) {
+        } else if let Some(p) = names::path_problem(folder_len[en.folder as usize] + 1 + utf16(&r.new)) {
             (Status::Invalid, p.hint())
         } else if notes[i].taken_online {
             (Status::Online, "Online-only (kept in the cloud): not opened, since that would download it, so its modified date was used".into())
@@ -232,7 +232,7 @@ pub fn compute(job: &Job, order: &[u32], cancelled: &dyn Fn() -> bool) -> Option
                 Slot { current: &l.entries[e as usize].name, new }
             })
             .collect();
-        for (k, clash) in check::clashes(&slots).into_iter().enumerate() {
+        for (k, clash) in names::clashes(&slots).into_iter().enumerate() {
             let Some(other) = clash else { continue };
             let e = members[k];
             let i = row_of[&e];

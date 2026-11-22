@@ -80,7 +80,7 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(not(test))]
     let fetch = Arc::new(net::fetch_release_list);
     #[cfg(test)]
-    let fetch = Arc::new(|_: &str| viberename::install::Fetched::Failed("a test build has no fetcher".into()));
+    let fetch = Arc::new(|_: &str| viberename::check::Fetched::Failed("a test build has no fetcher".into()));
 
     let picker = ui.as_weak();
     let deps = Deps {
@@ -115,7 +115,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }),
         inspect: Arc::new(move |installed: &bool| viberename::trust::inspect_from(started, &viberename::trust::own_exe(), *installed)),
         fetch,
-        release: viberename::install::Release::this(),
+        release: viberename::check::Release::this(),
     };
     let app = App::new(&ui, deps);
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));

@@ -3,7 +3,7 @@
 //! the path handed to Windows and what the app writes stay raw. (The family's, as in VibePrint,
 //! VibePath and VibeRepos.) In VibeRename it came with About's install check (`install`,
 //! `trust`), which the template wrote against it; the names it shows are made fit for display in
-//! `check::shown`.
+//! `names::shown`.
 
 /// Characters that change how the text around them reads without showing themselves: controls,
 /// bidirectional embeddings, overrides, isolates and marks, zero-width spaces and line

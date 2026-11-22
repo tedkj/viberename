@@ -7,7 +7,7 @@ pub mod controller;
 pub mod exif;
 pub mod fsx;
 pub mod host;
-pub mod install;
+pub mod names;
 pub mod plan;
 pub mod prefs;
 pub mod preview;
@@ -71,7 +71,7 @@ impl Default for Prefs {
 /// presets one by one (by name: added, replaced, deleted), so another instance's stay.
 impl prefs::Merge for Prefs {
     fn merge(latest: &mut Prefs, own: &Prefs, before: &Prefs) {
-        use check::fold;
+        use names::fold;
         let Prefs { theme, folder, subfolders, what, filter, sort, descending, show_hidden, steps, presets } = own;
         macro_rules! take {
             ($($f:ident),*) => {$(
