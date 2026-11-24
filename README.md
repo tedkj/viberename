@@ -24,58 +24,77 @@ plan, once, and only if every file is still the one the plan saw.
 
 | Command | What it does |
 | --- | --- |
-| `plan <folder or files...> --steps <json or @file>` (or `--preset <name>`) | Works out the new names with the app's steps and preview, saves the plan. Changes nothing. Options: `--subfolders`, `--what files\|folders\|both`, `--filter`, `--sort`, `--descending`, `--hidden` |
+| `plan <folder or files...> --steps <json or @file>` (or `--preset <name>`) | Works out the new names with the app's steps and preview, saves the plan. Changes nothing. Options: `--subfolders`, `--what files\|folders\|both`, `--filter`, `--sort`, `--descending`, `--hidden`, `--exclude <path>` (repeats: leaves that item out, as unticking its row does), `--show all\|renames\|problems`, `--limit` |
 | `apply <plan id>` | Renames as planned, through the undo journal |
 | `undo <id>` | Undoes that batch, as the window's Undo does (the id is always given: `history` lists them) |
-| `history` | The batches that can still be undone |
+| `recover <id> --old-names \| --new-names` | Settles a rename or undo that was cut short (the exe killed, the PC off), so every item ends with its old or its new name |
+| `history [--all] [<id>]` | The batches that can still be undone and the interrupted ones; `--all` every batch kept; with an id, that batch's items |
 | `presets` | The presets saved in the window, with their steps |
-| `help [steps]` | Every command, option and step kind, with examples |
+| `start apply <plan id>` | Runs `apply` in the background and answers at once with a run id: for big plans. One at a time. `--out <file.json>` puts the run file there instead of the app's runs folder |
+| `status <run id or run file>` | A background apply's state, progress and, at the end, its report (a run file's path for a run started with `--out`) |
+| `stop <run id>` | Stops a background apply between two items (its batch then waits as interrupted for `recover`) |
+| `runs` | The background applies' run files |
+| `help [<command> \| steps]` | Every command and option (or one command), every refusal word, and with `steps` every step kind, with examples |
 | `version` | The app and contract version |
 
-Every command takes `--out <file>` to write the same document to a file too: in a folder that
-exists, never inside VibeRename's own folders, and never over an existing file unless
-`--overwrite` is given. Exit code 0: done; 1: not done (the document says
-what happened); 2: the command line was wrong.
+Every other command takes `--out <file.json>` to write the same document to a file too: a `.json`
+file in a folder that exists, never inside VibeRename's own folders, and never over an existing
+file unless `--overwrite` is given. Exit code 0: done; 1: not done, or done in part (`partial`:
+the document says exactly what happened); 2: the command line was wrong. Every document says
+whether the exe runs with administrator rights (`elevated`); it never asks for them. Long lists
+are capped by `--limit`, with the full count beside them.
+
+A rename cut short (an agent's timeout killing `apply`, say) blocks only plans over its own
+items: `apply` names it, `history` lists it, and `recover` settles it without the window.
 
 ```
 > VibeRename-cli.exe plan "C:\Photos\Trip" --steps "[{\"kind\":\"replace\",\"find\":\"IMG_\",\"with\":\"Trip-\"}]" --filter "*.jpg"
 {
   "app": "viberename",
   "version": "0.1.0-preview",
-  "contract": 1,
+  "contract": 2,
+  "elevated": false,
   "command": "plan",
   "ok": true,
   "result": {
+    "summary": "2 will be renamed, 0 keep their names, 0 clash with another name, 0 have a name Windows refuses or are not renamed here. Ready to apply; nothing was renamed yet.",
     "plan": {
-      "id": "001795448007993-36436",
-      "file": "C:\\Users\\you\\AppData\\Local\\com.tedkj.viberename\\plans\\001795448007993-36436.json",
+      "id": "001795487602144-35036",
+      "file": "C:\\Users\\you\\AppData\\Local\\com.tedkj.viberename\\plans\\001795487602144-35036.json",
       "folder": "C:\\Photos\\Trip",
       "counts": {
         "rename": 2,
         "unchanged": 0,
+        "left_out": 0,
         "conflict": 0,
         "invalid": 0
       },
       "ready": true,
+      "show": "all",
       "items": [
         {
           "from": "C:\\Photos\\Trip\\IMG_0001.jpg",
           "to": "C:\\Photos\\Trip\\Trip-0001.jpg",
           "status": "rename",
+          "flag": null,
           "note": null
         },
         {
           "from": "C:\\Photos\\Trip\\IMG_0002.jpg",
           "to": "C:\\Photos\\Trip\\Trip-0002.jpg",
           "status": "rename",
+          "flag": null,
           "note": null
         }
       ],
-      "unreadable": []
+      "items_total": 2,
+      "unreadable": [],
+      "unreadable_total": 0,
+      "more": false
     }
   }
 }
-> VibeRename-cli.exe apply 001795448007993-36436
+> VibeRename-cli.exe apply 001795487602144-35036
 ```
 
 The output above is from a real run, with the folder's path shortened to `C:\Photos\Trip` and the

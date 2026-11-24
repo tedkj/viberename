@@ -70,6 +70,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
+    # The command line's shared path guard (src/cli_guard.rs, from VibeSpace): `elevated()`
+    # (OpenProcessToken), the logon session's connection table (NetUseEnum), and files made inside
+    # a folder held open (NtCreateFile, the move by handle).
+    "Win32_System_Threading",
+    "Win32_System_IO",
+    "Win32_NetworkManagement_NetManagement",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
 ] }
 # The Replace step's regular expressions (the spec asks for Rust's own syntax). The version in
 # VibeFTP's audited lock.

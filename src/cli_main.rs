@@ -32,8 +32,21 @@ fn main() {
     }
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let code = {
-        let mut out = std::io::stdout().lock();
-        let mut env = viberename::cli::Env { config: paths.config, local_data: paths.local_data, mover: &mut viberename::apply::Disk, out: &mut out };
+        // The servers a share path may name: the app's remembered places and the servers with a
+        // drive letter mapped to them (src/cli_guard.rs, read only when a share path is checked).
+        let places = viberename::cli::SavedPlaces::new(paths.config.clone(), paths.local_data.clone());
+        let mut env = viberename::cli::Env {
+            config: paths.config,
+            local_data: paths.local_data,
+            mover: &mut viberename::apply::Disk,
+            places: &places,
+            probe: &viberename::cli_guard::probe,
+            // `start apply`: this exe started again, detached (src/cli_runs.rs).
+            spawn: &viberename::cli_runs::spawn_detached,
+            alive: &viberename::cli_runs::process_alive,
+            halt: &|code| std::process::exit(code),
+        };
+        // The panic hook first, then the one document on stdout (src/cli_core.rs).
         viberename::cli::run(&args, &mut env)
     };
     std::process::exit(code);

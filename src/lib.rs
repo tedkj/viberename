@@ -4,6 +4,9 @@
 pub mod apply;
 pub mod check;
 pub mod cli;
+pub mod cli_core;
+pub mod cli_guard;
+pub mod cli_runs;
 pub mod controller;
 pub mod exif;
 pub mod fsx;

@@ -392,6 +392,10 @@ pub struct Journal {
 /// Batches kept for History and Undo.
 pub const KEEP: usize = 20;
 
+/// How many times a run's log open is asked again past a probe's sharing violation (`open_log`,
+/// 20 ms apart).
+const LOG_TRIES: u32 = 10;
+
 impl Journal {
     pub fn new(dir: PathBuf) -> Journal {
         Journal { dir }
@@ -444,18 +448,115 @@ impl Journal {
     /// A fresh log for a run of `b` (an old one goes: `b.at` already holds what it said). It
     /// stays open, readable but not writable by anyone else, while the run lasts: that is how
     /// another VibeRename tells a batch being run from one left unfinished.
+    ///
+    /// A sharing violation (32) is asked again a few times, 20 ms apart: it is another process's
+    /// `log_held` probe, which opens the log for writing for an instant. `live` asks the claim
+    /// first, but a check that found no claim a moment before this run took it can still be
+    /// about to probe the log when the run gets here (a checker thread descheduled between its
+    /// two looks: the flake of `checks_from_other_handles_never_fail_a_run_or_a_claim`). The run
+    /// holds the claim, so no other run can hold the log; the probe's handle is gone at once.
     fn open_log(&self, b: &Batch) -> std::io::Result<Log> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
-        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).share_mode(FILE_SHARE_READ).open(self.log_path(&b.id))?;
+        let open = || std::fs::OpenOptions::new().create(true).write(true).truncate(true).share_mode(FILE_SHARE_READ).open(self.log_path(&b.id));
+        let mut tries = 0;
+        let file = loop {
+            match open() {
+                Err(e) if e.raw_os_error() == Some(32) && tries < LOG_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                r => break r?,
+            }
+        };
         Ok(Log::on(Box::new(file)))
     }
 
-    /// Is `id` being run right now (by this or another process)?
+    /// Is `id` being run right now (by this or another process): its log held open by a run, or
+    /// the batch claimed (`claim`) by a rename, an undo or a recovery?
     pub fn live(&self, id: &str) -> bool {
+        // The claim first (RENAME-V2-3): it is held from before a run's batch is saved, so a
+        // check never opens the log of a batch being run, which in the instant between the
+        // batch's save and the log's open would make that run fail on the log.
+        self.claimed(id) || self.log_held(id)
+    }
+
+    /// Is `id`'s log held open by a run right now?
+    pub fn log_held(&self, id: &str) -> bool {
         match std::fs::OpenOptions::new().append(true).open(self.log_path(id)) {
             Ok(_) => false,
             Err(e) => e.raw_os_error() == Some(32), // ERROR_SHARING_VIOLATION
+        }
+    }
+
+    /// Batch `id`'s claim file (`claim`): `<journal>\<id>.run`.
+    pub fn run_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.run"))
+    }
+
+    /// Take batch `id` for this process (CLI v2, the per-batch claim): its `<id>.run` file opened
+    /// with no sharing and deleted by the system when the handle closes, however the process ends
+    /// (a kill too, so a dead claimer never blocks). Taken BEFORE the batch is read, by a rename,
+    /// an undo and a recovery alike, so two processes never both rewrite one batch (a second
+    /// recoverer used to save its own view of the batch, then fail on the log and say "nothing
+    /// was changed").
+    ///
+    /// A sharing violation (32) is another process's claim, or a check (`claimed`) opening it this
+    /// instant; "access denied" (5) is a claim let go this instant, still being deleted. Both are
+    /// asked again a few times, 20 ms apart, before 32 is `Busy` (RENAME-V2-3). A 5 that stays is
+    /// looked at (RENAME-V2-2): a read-only file there is made writable, an empty folder there is
+    /// removed, once, and the claim tried again; what is still in the way is `Blocked`.
+    pub fn claim(&self, id: &str) -> Result<Claim, ClaimError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const WRITE_AND_DELETE: u32 = 0x4001_0000; // GENERIC_WRITE | DELETE
+        let path = self.run_path(id);
+        let open = || std::fs::OpenOptions::new().write(true).access_mode(WRITE_AND_DELETE).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path);
+        let mut tries = 0;
+        let mut cleared = false;
+        loop {
+            match open() {
+                Ok(f) => return Ok(Claim(f)),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) if e.raw_os_error() == Some(32) => return Err(ClaimError::Busy),
+                Err(e) if e.raw_os_error() == Some(5) => {
+                    // Something made by someone else: clear it once (a read-only file, an empty
+                    // folder), then try again.
+                    let what = std::fs::symlink_metadata(&path);
+                    let blocking = what.as_ref().is_ok_and(|m| m.is_dir() || m.permissions().readonly());
+                    if !blocking {
+                        return Err(ClaimError::Io(e));
+                    }
+                    if cleared {
+                        return Err(ClaimError::Blocked(path.clone()));
+                    }
+                    cleared = true;
+                    let _ = match what {
+                        Ok(m) if m.is_dir() => std::fs::remove_dir(&path),
+                        Ok(m) => {
+                            let mut p = m.permissions();
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            p.set_readonly(false);
+                            std::fs::set_permissions(&path, p)
+                        }
+                        Err(_) => Ok(()),
+                    };
+                    tries = 4; // one more try
+                }
+                Err(e) => return Err(ClaimError::Io(e)),
+            }
+        }
+    }
+
+    /// Is batch `id` claimed by a process right now (`claim`)? A read open fails with a sharing
+    /// violation exactly while a claim holds the file; one not there, or being deleted, is free.
+    pub fn claimed(&self, id: &str) -> bool {
+        match std::fs::OpenOptions::new().read(true).open(self.run_path(id)) {
+            Ok(_) => false,
+            Err(e) => e.raw_os_error() == Some(32),
         }
     }
 
@@ -474,9 +575,12 @@ impl Journal {
         let _ = std::fs::remove_file(self.log_path(id));
     }
 
+    /// The batch's files: its log, its file, and a claim file left behind (a claim that is held
+    /// refuses the delete, harmlessly: its holder's handle removes it when it closes).
     pub fn remove(&self, id: &str) {
         self.drop_log(id);
         let _ = std::fs::remove_file(self.json(id));
+        let _ = std::fs::remove_file(self.run_path(id));
     }
 
     /// Every batch on disk, newest first (ids sort by time).
@@ -540,6 +644,36 @@ impl Journal {
     pub fn replay(&self, b: &Batch) -> (Vec<String>, HashMap<usize, String>) {
         replay(&b.at, &self.read_log(&b.id).unwrap_or_default())
     }
+}
+
+/// A batch held by this process (`Journal::claim`) while the handle lives.
+pub struct Claim(#[allow(dead_code)] std::fs::File);
+
+/// Why a batch could not be claimed (`Journal::claim`).
+#[derive(Debug)]
+pub enum ClaimError {
+    /// Another process holds it.
+    Busy,
+    /// Something VibeRename did not make is at the claim file's path and could not be cleared (a
+    /// folder with something in it, a read-only file that stays so): that path.
+    Blocked(PathBuf),
+    Io(std::io::Error),
+}
+
+/// The start of the engine's sentence when a batch's claim file is in the way (`ClaimError::
+/// Blocked`): the command line tells it by this, the window shows the sentence.
+pub const CLAIM_BLOCKED: &str = "Something is in the way of this rename's journal";
+
+/// The claim on batch `id`, or why not, in the engine's words: `busy` when another process holds
+/// it, `gone` when the journal does not hold the batch, the file in the way by name, else
+/// `nothing` and the error.
+fn take(j: &Journal, id: &str, busy: &str, gone: &str, nothing: &str) -> Result<Claim, String> {
+    j.claim(id).map_err(|e| match e {
+        ClaimError::Busy => busy.to_string(),
+        ClaimError::Blocked(p) => format!("{CLAIM_BLOCKED}: {} is a folder or a read-only file that VibeRename did not make, so nothing was changed. Remove it, then try again", p.display()),
+        ClaimError::Io(_) if !j.holds(id) => gone.to_string(),
+        ClaimError::Io(e) => format!("{nothing}: the journal could not be written ({e})"),
+    })
 }
 
 pub struct Log {
@@ -1058,6 +1192,16 @@ pub fn rename_as(j: &Journal, id: &str, folder: &str, renames: &[Rename], mover:
     if items.is_empty() {
         return Ok(Report::default());
     }
+    // The batch is this run's from before it is first saved until it is done (the per-batch
+    // claim, `Journal::claim`): a recovery started meanwhile (another window's start, the
+    // command line's recover) is told it is busy instead of rewriting it.
+    let journal_err = |e: std::io::Error| format!("Nothing was renamed: the journal could not be written ({e})");
+    std::fs::create_dir_all(j.dir()).map_err(journal_err)?;
+    let _claim = j.claim(id).map_err(|e| match e {
+        ClaimError::Io(e) => journal_err(e),
+        ClaimError::Busy => "Nothing was renamed: another VibeRename holds this batch".to_string(),
+        ClaimError::Blocked(p) => format!("Nothing was renamed: {} is in the way of the journal", p.display()),
+    })?;
     fill_ids(&mut items);
     let at: Vec<String> = items.iter().map(|i| i.from.clone()).collect();
     let n = items.len();
@@ -1309,6 +1453,14 @@ fn overlaps(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     a.iter().any(|p| inside(p, b)) || b.iter().any(|p| inside(p, a))
 }
 
+/// Does batch `b` touch `paths` (`plan::key`s): one of them is a path its items had or may have
+/// (`touched`: every name an unfinished batch's items may be under), or a folder of one, or the
+/// other way round (`overlaps`)? The command line's apply asks it of each interrupted batch, so
+/// one cut short blocks only a plan over its own items (CLI v2).
+pub fn touches(b: &Batch, paths: &HashSet<String>) -> bool {
+    overlaps(&touched(b), paths)
+}
+
 /// Folder `dir` does not answer now (a drive unplugged, a share down), told from one that is
 /// gone (RVC2-7). It is not a folder now, and either no folder above it answers (the drive or
 /// share itself is away) or the nearest one that does still holds its name without it being
@@ -1348,6 +1500,9 @@ fn away_refusal(dir: &Path) -> String {
 
 /// Rename batch `id` back, newest first. Items no longer named as we left them are skipped.
 pub fn undo(j: &Journal, id: &str, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+    // Claimed before the journal is read (CLI v2): another process undoing or recovering this
+    // batch now is busy, never a second writer of it.
+    let _claim = take(j, id, "Another VibeRename is undoing or recovering this rename right now", "This batch is no longer in the history", "Nothing was undone")?;
     let all = j.all();
     let Some(pos) = all.iter().position(|b| b.id == id) else { return Err("This batch is no longer in the history".into()) };
     if let Some(why) = blocked(&all, pos, &|id| j.live(id)) {
@@ -1620,7 +1775,31 @@ fn by_id(v: Vec<(String, u128)>) -> HashMap<u128, Vec<String>> {
 
 /// Finish (`finish`) or roll back an unfinished batch.
 pub fn recover(j: &Journal, id: &str, finish: bool, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    recovery(j, id, finish, false, None, mover, progress)
+    recovery(j, id, Want::Finish(finish), false, None, mover, progress).map(|r| r.0)
+}
+
+/// The names an interrupted batch ends with (`recover_to`), named by that end state (CLI v2): for
+/// an interrupted undo, "roll back" puts the NEW names back, which "back to how it was" would
+/// hide from a caller who wants the old ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    OldNames,
+    NewNames,
+}
+
+/// What a recovery is asked for: the window's Finish or Roll back, or an end state.
+#[derive(Clone, Copy)]
+enum Want {
+    Finish(bool),
+    Names(End),
+}
+
+/// Recover interrupted batch `id` so its items end with their old or new names, whatever it was
+/// doing when it was cut short: a rename (old names: roll back; new names: finish) or an undo
+/// (old names: finish; new names: roll back). Decided after the batch is claimed and read, so it
+/// is the batch as it is then. Also says which it was: true for an undo.
+pub fn recover_to(j: &Journal, id: &str, end: End, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<(Report, bool), String> {
+    recovery(j, id, Want::Names(end), false, None, mover, progress)
 }
 
 /// Finish an unfinished batch and give up on the items it cannot reach (RVCD4-1): they keep
@@ -1631,14 +1810,28 @@ pub fn recover(j: &Journal, id: &str, finish: bool, mover: &mut dyn Mover, progr
 /// `asked`: what the question the user answered said was waiting (RVC6-2: not the journal's,
 /// which another window may have changed since).
 pub fn give_up(j: &Journal, id: &str, asked: Option<&Waiting>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    recovery(j, id, true, true, asked, mover, progress)
+    recovery(j, id, Want::Finish(true), true, asked, mover, progress).map(|r| r.0)
 }
 
-fn recovery(j: &Journal, id: &str, finish: bool, give_up: bool, asked: Option<&Waiting>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    let mut b = j.load(id).ok_or("The interrupted batch is no longer in the journal")?;
+fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Waiting>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<(Report, bool), String> {
+    // Claimed before the batch is read (CLI v2): a second recoverer (the window's start dialog
+    // while the command line recovers, two command lines) is busy, and changes nothing. The log
+    // held by a run of an older build is busy too.
+    let gone = "The interrupted batch is no longer in the journal";
+    let _claim = take(j, id, "Another VibeRename is finishing or rolling back this rename right now, so nothing was changed", gone, "Nothing was changed")?;
+    if j.log_held(id) {
+        return Err("Another VibeRename is renaming these items right now, so nothing was changed".into());
+    }
+    let mut b = j.load(id).ok_or(gone)?;
     if !b.unfinished() {
         return Err("This batch is not unfinished".into());
     }
+    let undoing = b.state == State::Undoing;
+    let finish = match want {
+        Want::Finish(f) => f,
+        Want::Names(End::OldNames) => undoing,
+        Want::Names(End::NewNames) => !undoing,
+    };
     let Located { mut found, failed: failed_before, unsure, mut orphaned, renamed_since, said, exact } = locate(j, &b);
     // A folder the batch renamed in that is not that folder now (RIN4-6), or on another drive at
     // the same letter (RVC3-3): its items are left alone, as under a batch folder that was not
@@ -1696,7 +1889,7 @@ fn recovery(j: &Journal, id: &str, finish: bool, give_up: bool, asked: Option<&W
             let (why, at) = reach_of(&b.items[now[0]], &pre[now[0]], &away, changed.as_deref());
             b.waiting = Some(Waiting { why, at, n: now.len(), items: now.clone() });
             j.save(&b).map_err(|e| format!("Nothing was changed: the journal could not be written ({e})"))?;
-            return Ok(Report { batch: Some(b.id.clone()), still: now.len(), again: true, ask_again: Some(Box::new(b)), ..Report::default() });
+            return Ok((Report { batch: Some(b.id.clone()), still: now.len(), again: true, ask_again: Some(Box::new(b)), ..Report::default() }, undoing));
         }
     }
     // Finishing a rename: the new names, except for items that had failed already (they go
@@ -1836,5 +2029,5 @@ fn recovery(j: &Journal, id: &str, finish: bool, give_up: bool, asked: Option<&W
         j.save(&b).map_err(|e| format!("Done, but the journal could not be finished ({e})"))?;
         j.drop_log(&b.id);
     }
-    Ok(r)
+    Ok((r, undoing))
 }
