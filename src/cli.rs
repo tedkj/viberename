@@ -30,7 +30,7 @@
 
 use crate::apply::{self, Journal, Mover};
 use crate::cli_core::{self as core, J};
-use crate::cli_guard::{self as guard, Checked, Places, Probe, Protected, ReadRefusal, Refusal as PathRefusal};
+use crate::cli_guard::{self as guard, AtError, Checked, OwnFolder, Places, Probe, Protected, ReadRefusal, Refusal as PathRefusal, WalkRefusal};
 use crate::cli_runs as runs;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -38,11 +38,10 @@ use crate::names::{self, Slot, fold};
 use crate::preview::{self, Job, Status};
 use crate::rules::{self, Counter, Facts, Stamp, Step};
 use crate::scan::{self, Listing, Source, SortKey, ViewOpts, What};
-use crate::{Prefs, controller, fsx, plan, prefs};
+use crate::{Prefs, controller, fsx, plan};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -70,10 +69,6 @@ const PLAN_CAP: u64 = scan::MAX_ITEMS as u64 * 2048;
 /// A panic's one sentence (`install_panic_hook`).
 const BUG: &str = "Something went wrong inside VibeRename; this is a bug.";
 
-/// The most of one journal batch file read for its `roots` (`SavedPlaces`): a batch bigger than
-/// this names no remembered server. And the most batch files looked at, newest first.
-const BATCH_READ_CAP: u64 = 16 << 20;
-const BATCHES_READ: usize = 64;
 
 /// A detached copy of the companion started with these arguments in this folder.
 pub type SpawnFn = dyn Fn(&[OsString], &Path) -> Result<runs::Process, String>;
@@ -101,9 +96,9 @@ pub struct Env<'a> {
 }
 
 /// VibeRename's remembered places (F13): the servers of the window's last folder (prefs.json
-/// `folder`) and of the journal batches' `roots` (shares renamed in before), read read-only
-/// through the capped reader, never through the window's store or the journal's loader. Read
-/// once, when a share path is first checked. The servers with a drive letter mapped to them are the
+/// `folder`), read read-only through the capped reader, never through the window's store. Read
+/// once, when a share path is first checked. A batch's own roots count for that batch's undo and
+/// recover only (`BatchPlaces`); `local_data` is kept for the exe's call. The servers with a drive letter mapped to them are the
 /// guard's own (`connected`).
 pub struct SavedPlaces {
     pub config: PathBuf,
@@ -119,56 +114,59 @@ impl SavedPlaces {
 
 impl Places for SavedPlaces {
     fn remembered(&self) -> Vec<String> {
-        self.read.get_or_init(|| saved_servers(&self.config, &self.local_data)).clone()
+        self.read.get_or_init(|| saved_servers(&self.config)).clone()
     }
 }
 
-/// One of the app's own files, read through the guard all the same (`check_path` with no places:
-/// a profile on a share is not read) and capped.
-fn read_own(file: &Path, cap: u64) -> Result<Vec<u8>, ReadRefusal> {
-    match guard::check_path(file, &cwd(), &guard::NoPlaces) {
-        Ok(c) => guard::read_capped(&c, cap),
-        Err(_) => Err(ReadRefusal::NotAFile),
-    }
+/// Why one of the app's own files was not read (`read_own`).
+enum Unread {
+    /// Not there (the file, or its folder).
+    Missing,
+    Io(std::io::Error),
+    /// Refused: the guard's word (a link, a folder, too big, a folder not held as itself).
+    Refused(&'static str),
 }
 
-/// The servers of `SavedPlaces`: prefs.json's `folder`, and the `roots` of the newest
-/// BATCHES_READ batch files (each at most BATCH_READ_CAP bytes). Anything unreadable names none.
-pub fn saved_servers(config: &Path, local_data: &Path) -> Vec<String> {
+/// One of the app's own files, `name` in the folder `data` (the app's config or local data folder
+/// itself) and `parts` below it, read through that folder held as itself (`cli_guard::own_folder`:
+/// walked from the drive down, no link taken from `data` on, never made here) and opened as itself
+/// by its handle (a link there is not read), at most `cap` bytes.
+fn read_own(data: &Path, parts: &[&str], name: &str, cap: u64) -> Result<Vec<u8>, Unread> {
+    let folder = match guard::own_folder(data, parts, false) {
+        Ok(f) => f,
+        Err(WalkRefusal::Missing { .. }) => return Err(Unread::Missing),
+        Err(WalkRefusal::Os(c)) => return Err(Unread::Io(std::io::Error::from_raw_os_error(c as i32))),
+        Err(r) => return Err(Unread::Refused(r.word())),
+    };
+    folder.read_capped(name, cap).map_err(|r| match r {
+        ReadRefusal::Missing => Unread::Missing,
+        ReadRefusal::Io(e) => Unread::Io(e),
+        r => Unread::Refused(r.word()),
+    })
+}
+
+/// The servers of `SavedPlaces`: prefs.json's `folder` (read through its folder held as itself,
+/// `read_own`). The journal's batches vouch for the servers of their own roots only for their own
+/// `undo` and `recover` (`BatchPlaces`, RENAME3-N-4), never as known servers here: a planted batch
+/// file makes no server known to a new plan. Anything unreadable names none.
+pub fn saved_servers(config: &Path) -> Vec<String> {
     #[derive(Deserialize)]
     struct FolderOnly {
         #[serde(default)]
         folder: Option<String>,
     }
-    #[derive(Deserialize)]
-    struct RootDir {
-        dir: String,
-    }
-    #[derive(Deserialize)]
-    struct RootsOnly {
-        #[serde(default)]
-        roots: Vec<RootDir>,
-    }
     let mut out = Vec::new();
-    if let Ok(b) = read_own(&config.join("prefs.json"), PREFS_CAP)
+    if let Ok(b) = read_own(config, &[], "prefs.json", PREFS_CAP)
         && let Ok(p) = serde_json::from_slice::<FolderOnly>(&b)
         && let Some(s) = p.folder.as_deref().and_then(guard::server_of)
     {
         out.push(s);
     }
-    let journal = local_data.join("journal");
-    let mut names: Vec<String> = std::fs::read_dir(&journal)
-        .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_str().filter(|n| n.ends_with(".json")).map(String::from)).collect())
-        .unwrap_or_default();
-    names.sort();
-    names.reverse();
-    for n in names.into_iter().take(BATCHES_READ) {
-        if let Ok(b) = read_own(&journal.join(n), BATCH_READ_CAP)
-            && let Ok(r) = serde_json::from_slice::<RootsOnly>(&b)
-        {
-            out.extend(r.roots.iter().filter_map(|r| guard::server_of(&r.dir)));
-        }
-    }
+    finish_servers(out)
+}
+
+/// The servers found, each once (case-blind).
+fn finish_servers(mut out: Vec<String>) -> Vec<String> {
     out.sort_by_key(|s| s.to_lowercase());
     out.dedup_by_key(|s| s.to_lowercase());
     out
@@ -205,6 +203,12 @@ pub const STATES: &[&str] = &[
     "stopped",
     "unreadable",
     "not_found",
+    // a folder walked or held as itself (the guard's `walk` and `own_folder`, `WALK_STATES`): the
+    // app's plans and journal folders, and the person's folders at plan, apply, undo and recover
+    "network",
+    "odd_name",
+    "placeholder",
+    "too_deep",
     // why a batch cannot be undone (undo, history's `blocked`), and a batch's states
     "interrupted_newer",
     "newer_batch",
@@ -269,7 +273,7 @@ pub static APP: core::App = core::App {
         "Every apply goes into VibeRename's own undo journal (the newest 20 batches are kept): undo <id> takes it back, from here or from the window's History, and the window's renames can be undone here by their id.",
         "A rename or undo cut short (this exe killed on a timeout, VibeRename closed, the PC off) waits as an interrupted batch: history lists it, apply refuses only plans over its items (error.state interrupted, error.items names it), and recover <id> --old-names or --new-names settles it (VibeRename's window offers the same when it starts).",
         "Lists that grow with the input are capped by --limit, with a _total key beside each and more when anything was cut; counts are always whole. summary, where there is one, comes first and holds counts only.",
-        "Plans are kept in VibeRename's own local data folder (plans) and removed 30 days after they were made.",
+        "Plans are kept in VibeRename's own local data folder (plans) and removed 30 days after they were made. That folder and the journal are used only as themselves: a link at either, or in either, is refused (error.state link), never followed.",
         "Names and paths are given exactly as they are. A name that is not valid Unicode is given lossily with \"lossy\": true, and is never renamed.",
         "Times are local, with their offset (RFC 3339). Sizes are in bytes.",
         "This exe never opens a window, never asks for administrator rights, never goes online, and never changes the window's settings (prefs.json is only read, for presets).",
@@ -302,8 +306,8 @@ const PLAN: core::Cmd = core::Cmd {
         r#"plan C:\Photos\Trip --steps @steps.json --exclude C:\Photos\Trip\IMG_0001.jpg --exclude C:\Photos\Trip\IMG_0002.jpg"#,
         r#"plan C:\Docs\a.txt C:\Docs\b.txt --preset "Clean names" --out plan.json"#,
     ],
-    result: "summary, then plan { id, file, folder, counts { rename, unchanged, left_out, conflict, invalid }, ready, show, items [ { from, to, status, flag, note } ], items_total, unreadable [ paths ], unreadable_total, more }. from and to are full paths (to: where the item will be once the plan is applied); note says why. ready is true when something gets renamed and nothing is in conflict or invalid: when the window's Rename button would be on. Only a ready plan can be applied. file is the saved plan, for a person to look at. unreadable: paths given or subfolders that could not be read.",
-    values: &[("status", &["rename", "unchanged", "conflict", "invalid"]), ("flag", &["no_exif", "online_only", "left_out"])],
+    result: "summary, then plan { id, file, folder, counts { rename, unchanged, left_out, conflict, invalid }, ready, show, items [ { from, to, status, flag, note } ], items_total, unreadable [ paths ], unreadable_total, more }. from and to are full paths (to: where the item will be once the plan is applied); note says why. ready is true when something gets renamed and nothing is in conflict or invalid: when the window's Rename button would be on. Only a ready plan can be applied. file is the saved plan, for a person to look at. unreadable: paths given or subfolders that could not be read. A photo's date taken is read from the file itself, never through a link (flag link: its modified date stood in). Folders: on this PC's own disks each folder is walked step by step and never through a link (a junction onto a local drive or a volume mounted in a folder is followed to its target and walked there); a folder on a server the person already uses (a share, or a drive letter mapped to it) passes by the path rule and a probe that it is a folder on that same server, and links on the share are followed by the server, as always. A folder that cannot pass refuses the plan (error.state, error.path).",
+    values: &[("status", &["rename", "unchanged", "conflict", "invalid"]), ("flag", &["no_exif", "online_only", "link", "left_out"])],
     one_of: &[&["--steps", "--preset"]],
     ..core::Cmd::EMPTY
 };
@@ -314,7 +318,7 @@ const APPLY: core::Cmd = core::Cmd {
     args: &[core::Arg { name: "plan id", ty: core::Type::Text("plan id"), required: true, many: false, meaning: "The id plan printed (digits and a dash). Plans are read from VibeRename's own plans folder only (a path is refused), and only while they are at most 30 days old." }],
     options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many rows in items (failed rows first); items_total and more say what was cut. Under start, at most 200.")],
     examples: &["apply 001795410101797-63196"],
-    result: "summary, then applied { plan, undo, counts { renamed, failed }, items [ { from, to, result, reason, note } ], items_total, more }: as the run itself reports it, failed rows listed first (reason a code, note the engine's words); undo is the batch id for undo. A plan counts as applied from the moment its run starts: one whose batch is rolled back later (by recover or by the window) is not applied again, and one whose apply was killed before its first rename is used up too, with nothing renamed (make a new plan). error.code partial (exit 1, result kept): some items renamed and some not, or all renamed but the journal not finished (error.state interrupted, error.items [ { batch, folder, time } ]: recover settles it). Refused with error.code changed and error.items [ { path, why } ], nothing renamed, when any item is no longer what the plan saw or a new name is taken now. Refused (error.state): not_ready; done (applied already, its batch in detail); interrupted (this plan's apply, or another batch over the same items, was cut short: error.items [ { batch, folder, time } ], see recover; an interrupted batch elsewhere does not block); own_folder. busy (error.state running) while another apply of the same plan, or another VibeRename over the same items, runs.",
+    result: "summary, then applied { plan, undo, counts { renamed, failed }, items [ { from, to, result, reason, note } ], items_total, more }: as the run itself reports it, failed rows listed first (reason a code, note the engine's words); undo is the batch id for undo. A plan counts as applied from the moment its run starts: one whose batch is rolled back later (by recover or by the window) is not applied again, and one whose apply was killed before its first rename is used up too, with nothing renamed (make a new plan). error.code partial (exit 1, result kept): some items renamed and some not, or all renamed but the journal not finished (error.state interrupted, error.items [ { batch, folder, time } ]: recover settles it). Refused with error.code changed and error.items [ { path, why } ], nothing renamed, when any item is no longer what the plan saw, a new name is taken now, or a planned folder is gone or is not the folder the plan was made in. Every planned folder is reached again right before renaming, as plan reaches it (local folders walked step by step and never through a link but a junction onto a local drive or mounted volume; folders on a server the person uses by the path rule and a probe, links on the share followed by the server): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing renamed. Refused (error.state): not_ready; done (applied already, its batch in detail); interrupted (this plan's apply, or another batch over the same items, was cut short: error.items [ { batch, folder, time } ], see recover; an interrupted batch elsewhere does not block); own_folder. busy (error.state running) while another apply of the same plan, or another VibeRename over the same items, runs.",
     values: &[("result", &["renamed", "failed"]), ("reason", &["in_use", "denied", "taken", "gone", "write_protected", "name_refused", "too_long", "journal", "put_back", "stranded", "failed"])],
     startable: true,
     ends: true,
@@ -327,7 +331,7 @@ const UNDO: core::Cmd = core::Cmd {
     args: &[core::Arg { name: "batch id", ty: core::Type::Text("batch id"), required: true, many: false, meaning: "The batch to undo, always given: apply prints it, history lists them. undo never picks a batch by itself (the newest may be a rename made in the window)." }],
     options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many entries in each of items, left_alone and failed; the _total keys and more say what was cut.")],
     examples: &["undo 001795410101846-17420-000"],
-    result: "summary, then undo { id, undone, items [ { from, to } ], items_total, left_alone [ { path, reason, detail } ], left_alone_total, failed [ { path, reason, detail } ], failed_total, still_to_undo, more }. reason is a code, detail the engine's words. still_to_undo counts items that could not be looked at (a drive away): a later undo takes them. error.code partial when some items were undone and some not; changed or io when none was. Refused with error.state: interrupted (this batch was cut short: see recover), interrupted_newer, newer_batch (undo the newer one first), undone, nothing_left, given_up, away, other_volume, folder_changed, blocked; busy (running) while another VibeRename runs it.",
+    result: "summary, then undo { id, undone, items [ { from, to } ], items_total, left_alone [ { path, reason, detail } ], left_alone_total, failed [ { path, reason, detail } ], failed_total, still_to_undo, more }. reason is a code, detail the engine's words. still_to_undo counts items that could not be looked at (a drive away): a later undo takes them. error.code partial when some items were undone and some not; changed or io when none was. Refused with error.state: interrupted (this batch was cut short: see recover), interrupted_newer, newer_batch (undo the newer one first), undone, nothing_left, given_up, away, other_volume, folder_changed, blocked; busy (running) while another VibeRename runs it. Every folder of the batch is reached first, as plan reaches folders (local ones walked step by step and never through a link but a junction onto a local drive or mounted volume; ones on a server the person uses, or the batch's own share, by the path rule and a probe, links on the share followed by the server): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing undone. busy only when another VibeRename holds the batch's claim.",
     values: &[("reason", &["renamed_since", "replaced", "away", "other_volume", "folder_changed", "folder_left", "ambiguous", "not_found", "unknown", "failed"])],
     ..core::Cmd::EMPTY
 };
@@ -342,7 +346,7 @@ const RECOVER: core::Cmd = core::Cmd {
         core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many entries in each of items and left; the _total keys and more say what was cut."),
     ],
     examples: &["recover 001795410101846-17420-000 --old-names"],
-    result: "summary, then recovered { batch, kind (rename or undo: what was cut short), ended (old_names or new_names), state, counts { moved, settled, left, still_out_of_reach }, items [ { from, to } ], items_total, left [ { path, reason, detail } ], left_total, more, undo (the batch id when it can be undone) }. state closed: rolled back completely and gone from the journal; interrupted: items out of reach keep it open. Every item is found by its file id first; items out of reach (a drive away) or that cannot be told apart are left as they are, and then error.code is partial (exit 1, result kept) and the batch stays interrupted: run recover again once they are back. recover changes no plan: the plan whose apply made the batch counts as applied already (see apply). busy (error.state running) while another VibeRename runs or recovers it; refused (error.state done, undone, ...) when it was not interrupted, or (claim_blocked, error.path) when a folder or read-only file VibeRename did not make is where the batch's claim file goes and could not be cleared.",
+    result: "summary, then recovered { batch, kind (rename or undo: what was cut short), ended (old_names or new_names), state, counts { moved, settled, left, still_out_of_reach }, items [ { from, to } ], items_total, left [ { path, reason, detail } ], left_total, more, undo (the batch id when it can be undone) }. state closed: rolled back completely and gone from the journal; interrupted: items out of reach keep it open. Every item is found by its file id first; items out of reach (a drive away) or that cannot be told apart are left as they are, and then error.code is partial (exit 1, result kept) and the batch stays interrupted: run recover again once they are back. recover changes no plan: the plan whose apply made the batch counts as applied already (see apply). busy (error.state running) while another VibeRename runs or recovers it; refused (error.state done, undone, ...) when it was not interrupted, or (claim_blocked, error.path) when a folder or read-only file VibeRename did not make is where the batch's claim file goes and could not be cleared. Every folder of the batch is reached first, as undo reaches them; one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing changed. A link where the batch's claim file goes is refused (error.state link, error.path).",
     values: &[("state", &["closed", "done", "partly_undone", "undone", "interrupted"]), ("kind", &["rename", "undo"])],
     one_of: &[&["--old-names", "--new-names"]],
     ..core::Cmd::EMPTY
@@ -357,7 +361,7 @@ const HISTORY: core::Cmd = core::Cmd {
         core::Opt::value("--limit", core::Type::Number { min: 0, max: LIMIT_MAX }, core::Def::None, "At most this many batches (default 20), or with an id this many items (default 200); the _total key and more say what was cut."),
     ],
     examples: &["history", "history --all", "history 001795410101846-17420-000"],
-    result: "batches [ { id, time, folder, state, files, folders, partly_undone, given_up, can_undo_now, blocked, blocked_detail } ], batches_total, more: blocked is a code (as undo's error.state) or null, blocked_detail the engine's words. An interrupted (or running) batch is { id, time, folder, state, kind, items, waiting { reason, at, items } or null }. With an id: batch { id, time, folder, state, kind, counts { items, new_names }, items [ { from, to, now, name (old, new or temporary), given_up } ], items_total, more }. time is null when it cannot be told.",
+    result: "batches [ { id, time, folder, state, files, folders, partly_undone, given_up, can_undo_now, blocked, blocked_detail } ], batches_total, more: blocked is a code (as undo's error.state) or null, blocked_detail the engine's words. An interrupted (or running) batch is { id, time, folder, state, kind, items, waiting { reason, at, items } or null, going }. With an id: batch { id, time, folder, state, kind, going, counts { items, new_names }, items [ { from, to, now, name (old, new or temporary), given_up } ], items_total, more }. time is null when it cannot be told. going says whether a VibeRename is running an interrupted batch right now, as its claim file shows in the journal folder's listing (true, false, or null when that cannot be told: a leftover from before this PC started, say); it is for showing only: undo and recover leave the deciding to the batch's claim itself, and answer busy only when another VibeRename really holds it. While a batch runs, its log can be read, so new_names counts what is renamed so far.",
     values: &[("state", &["done", "partly_undone", "undone", "interrupted", "running"])],
     not_together: &[&["id", "--all"]],
     default_notes: &[("--limit", "20 batches; with an id, 200 items")],
@@ -596,43 +600,336 @@ fn plan_path(env: &Env, label: &str, raw: &OsStr) -> Result<Checked, Doc> {
     }
 }
 
-/// Why a plan's applied mark was not written (`write_out`).
-enum Lost {
-    /// A file appeared at the path since the check, and --overwrite was not given.
-    Taken,
-    Io(std::io::Error),
+// ---------- the app's own folders, held; the person's folders, walked ----------
+//
+// The app's own files (plans, their marks and locks, the journal it shares with the window) go
+// through their folder held as itself (`cli_guard::own_folder`: walked from the drive down, no link
+// taken from the app's data folder on, held so it cannot be swapped): every file is made, written,
+// read, listed, pruned, deleted and locked by the folder's handle, opened as itself, so a link
+// planted there is refused, never followed (audit C-Rename-1..5, B-Rename-2). The person's
+// folders a plan or the journal names are reached again right before the engine uses them
+// (`reach`, audit A-Rename-1, A-Rename-2).
+
+/// One of the app's own folders could not be held as itself (`own_folder`'s refusal), as a
+/// document: `what` names it (plans, journal), `path` says where it is.
+fn own_refused(what: &str, path: &Path, r: WalkRefusal) -> Doc {
+    match r {
+        WalkRefusal::Missing { .. } => Doc::fail("not_found", format!("VibeRename's own {what} folder is not there and could not be made, so nothing was done.")).also("path", path_j(path)),
+        WalkRefusal::Os(c) => Doc::fail("io", format!("VibeRename's own {what} folder could not be opened, so nothing was done."))
+            .also("state", "unknown_folder")
+            .also("path", path_j(path))
+            .also("detail", core::os_words(&std::io::Error::from_raw_os_error(c as i32))),
+        r => Doc::fail("refused", format!("VibeRename's own {what} folder could not be held as itself (a link on the way, or not on this PC's own disks), so nothing was done.")).also("state", r.word()).also("path", path_j(path)),
+    }
 }
 
-/// A plan's applied mark, in the app's own plans folder (never a caller's path: `--out` goes
-/// through `cli_guard::write_output`): written beside it under a temporary name, then moved onto
-/// it: without `overwrite` by a move that never replaces (`fsx::rename`, MoveFileExW without
-/// REPLACE_EXISTING), which is the claim itself.
-fn write_out(file: &Path, body: &[u8], overwrite: bool) -> Result<(), Lost> {
-    let file = fsx::normalize(file);
-    let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut n = 0;
-    let (tmp, mut f) = loop {
-        let tmp = dir.join(format!("{name}.{}-{n}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(f) => break (tmp, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 20 => n += 1,
-            Err(e) => return Err(Lost::Io(e)),
-        }
-    };
-    let r = f.write_all(body).and_then(|_| f.sync_all()).map_err(Lost::Io);
-    drop(f);
-    let r = r.and_then(|_| {
-        if overwrite {
-            std::fs::rename(&tmp, &file).map_err(Lost::Io)
-        } else {
-            fsx::rename(&tmp, &file).map_err(|e| if e.exists() { Lost::Taken } else { Lost::Io(std::io::Error::from_raw_os_error(e.code as i32)) })
-        }
-    });
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+/// A held operation's refusal in words, for `detail`: Windows' own words, or the guard's word.
+fn at_words(e: &AtError) -> String {
+    match e {
+        AtError::Io(e) => core::os_words(e),
+        other => other.word().to_string(),
     }
-    r
+}
+
+/// The plans folder (`<local data>\plans`) held as itself: made when `make` (a plan is saved),
+/// else None when it is not there.
+fn plans_folder(env: &Env, make: bool) -> Result<Option<OwnFolder>, Doc> {
+    match guard::own_folder(&env.local_data, &["plans"], make) {
+        Ok(f) => Ok(Some(f)),
+        Err(WalkRefusal::Missing { .. }) if !make => Ok(None),
+        Err(r) => Err(own_refused("plans", &plans_dir(env), r)),
+    }
+}
+
+/// The window's journal (`<local data>\journal`) through its folder held as itself
+/// (`Journal::held`: every batch file, log and claim reached by that folder's handle, a window run
+/// told by a listing, never by opening its files): made when `make` (apply), else, when the folder
+/// is not there, a journal with nothing in it.
+fn journal(env: &Env, make: bool) -> Result<Journal, Doc> {
+    let dir = env.local_data.join("journal");
+    match guard::own_folder(&env.local_data, &["journal"], make) {
+        Ok(f) => {
+            // A writer's own temporary file left by a companion killed mid-save, a day old: only
+            // that name shape (`~<12 hex digits>.tmp`), never the window's files (RENAME3-N-7).
+            if make {
+                prune_own_temps(&f);
+            }
+            Ok(Journal::held(dir, Some(f)).with_canon(canonical_batch))
+        }
+        Err(WalkRefusal::Missing { .. }) if !make => Ok(Journal::held(dir, None).with_canon(canonical_batch)),
+        Err(r) => Err(own_refused("journal", &dir, r)),
+    }
+}
+
+/// A person's folder (named by a plan or by the journal, or listed by a scan), reached right
+/// before use (`reach`).
+enum Reached {
+    /// On one of this PC's own disks: walked from the drive down by the guard (`walk`: each step
+    /// opened as itself, relative to the one above it, no link of any kind passed, odd names
+    /// refused, a cloud placeholder folder passed without being listed), its last folder held
+    /// until this drops.
+    Local(guard::Walked),
+    /// On a share (the walk is for this PC's own disks): the path rule took it (a server the person
+    /// uses) and the probe found a folder that does not lead off the server its text names.
+    Share(Checked),
+}
+
+impl Reached {
+    /// The path the engine is handed: the one built from the names the walk found, in the plain
+    /// form the engine, the window and the journal keep (the engine opens every path in its `\\?\`
+    /// form, `fsx::long`, so it opens exactly the path walked); for a share, the checked path.
+    fn engine(&self) -> PathBuf {
+        match self {
+            Reached::Local(w) => plain_drive_path(w.as_path()),
+            Reached::Share(c) => c.shown(),
+        }
+    }
+
+    /// The folder's identity now (volume serial, file id): asked through the walk's held handle;
+    /// for a share, of its checked path.
+    fn identity(&self) -> Option<(u64, u128)> {
+        match self {
+            Reached::Local(w) => w.folder().and_then(|h| fsx::handle_identity(h)),
+            Reached::Share(c) => fsx::identity(c.as_path()),
+        }
+    }
+}
+
+/// A verbatim drive path (`\\?\C:\x`) in its plain form (`C:\x`); any other path as it is.
+fn plain_drive_path(p: &Path) -> PathBuf {
+    let b = p.as_os_str().as_encoded_bytes();
+    if b.len() >= 6 && b.starts_with(br"\\?\") && b[4].is_ascii_alphabetic() && b[5] == b':' {
+        // SAFETY: the four bytes cut off are ASCII, so the rest starts on a character.
+        return PathBuf::from(unsafe { OsStr::from_encoded_bytes_unchecked(&b[4..]) });
+    }
+    p.to_path_buf()
+}
+
+/// Why a folder was not reached (`reach`).
+enum Unreached {
+    /// Nothing there, or no folder there (a file in its place): not there as a folder.
+    Missing,
+    /// Refused: the error code, the state word, and Windows' error where it gave one.
+    Refused(&'static str, &'static str, Option<u32>),
+}
+
+/// The person's folder `dir` (a plain absolute path from a plan, the journal or a scan) reached
+/// right before use: the path rule first (F13, by the text: a share only on a server the person
+/// uses), then on a drive the guard's walk from the drive down (no link at any step, this PC's own
+/// disks only, any error but "not found" a refusal), on a share the probe (a folder, not one that
+/// leads off its server). The walk runs on `check_path`'s verbatim form of the very text the engine
+/// opens in its `\\?\` form, so the path judged is the path opened.
+fn reach(env: &Env, places: &dyn Places, dir: &Path) -> Result<Reached, Unreached> {
+    reach_with(env, places, dir, PERSON_WALK, &guard::walk)
+}
+
+/// `reach` with no junction passed (any junction on the way is `link`): for a plan or a batch so
+/// old it recorded no identity at all (a contract-1 plan without item ids, a journal batch with
+/// neither root nor item ids), which nothing else binds to the folders it named.
+fn reach_strict(env: &Env, places: &dyn Places, dir: &Path) -> Result<Reached, Unreached> {
+    reach_with(env, places, dir, STRICT_WALK, &guard::walk)
+}
+
+/// The walk of `reach_strict`: no junction passed.
+const STRICT_WALK: guard::WalkRules = guard::WalkRules { junctions: false, placeholder_folders: true };
+
+/// The walk the person's folders get (RENAME3-N-6): a junction onto a local drive or a local
+/// mounted volume is judged by its target and walked there (Pictures moved to D: by a junction,
+/// a volume mounted in a folder); any other link on the way is `link`.
+const PERSON_WALK: guard::WalkRules = guard::WalkRules { junctions: true, placeholder_folders: true };
+
+/// `reach` with the walk given (tests: a walk's answer played, such as `network` for a mapped
+/// drive, which no test may touch).
+fn reach_with(env: &Env, places: &dyn Places, dir: &Path, rules: guard::WalkRules, walk: &dyn Fn(&Checked, guard::WalkRules) -> Result<guard::Walked, WalkRefusal>) -> Result<Reached, Unreached> {
+    let c = guard::check_path(dir, &cwd(), places).map_err(|r| Unreached::Refused("refused", r.word(), None))?;
+    // The share route: a share path, and a drive path whose drive the walk says leads to another
+    // machine (a mapped network drive: the path rule takes a drive letter as it is, and the
+    // server is one the person uses by having mapped it), so both spellings of one server agree
+    // (RENAME3-N-1). The probe looks at what is there and refuses a path that leads off the drive
+    // or server its text names; links on the share itself are the server's to follow, as always.
+    let share = |c: Checked| match (env.probe)(&c) {
+        Probe::Folder => Ok(Reached::Share(c)),
+        Probe::Missing | Probe::File => Err(Unreached::Missing),
+        Probe::Device => Err(Unreached::Refused("refused", PathRefusal::Device.word(), None)),
+        Probe::Elsewhere => Err(Unreached::Refused("refused", PathRefusal::LinkElsewhere.word(), None)),
+        Probe::Unknown => Err(Unreached::Refused("refused", PathRefusal::UnknownFolder.word(), None)),
+    };
+    if let Ok(guard::Form::Share(_)) = guard::classify(dir) {
+        return share(c);
+    }
+    match walk(&c, rules) {
+        Ok(w) if w.is_folder() => Ok(Reached::Local(w)),
+        Ok(_) | Err(WalkRefusal::Missing { .. } | WalkRefusal::NotAFolder) => Err(Unreached::Missing),
+        Err(WalkRefusal::Network) => share(c),
+        Err(WalkRefusal::Os(code)) => Err(Unreached::Refused("io", PathRefusal::UnknownFolder.word(), Some(code))),
+        Err(r) => Err(Unreached::Refused("refused", r.word(), None)),
+    }
+}
+
+/// A folder `reach` refused, as a document: `what` says whose folder it is, `then` what was not
+/// done; the guard's word in `error.state`, the folder in `error.path`.
+fn unreached_doc(what: &str, dir: &Path, refused: (&'static str, &'static str, Option<u32>), then: &str) -> Doc {
+    let (code, state, os) = refused;
+    let d = Doc::fail(code, format!("{what} leads through a link, off this PC's own disks, or to something that cannot be walked now (error.state says which), so {then}.")).also("state", state).also("path", path_j(dir));
+    match os {
+        Some(c) => d.also("detail", core::os_words(&std::io::Error::from_raw_os_error(c as i32))),
+        None => d,
+    }
+}
+
+/// Each folder a plan renames in, reached right before the engine opens it (audit A-Rename-1):
+/// for each, the folder the engine is handed (by the plan's key; the path walked). One that leads
+/// through a link, off this PC's own disks, or to something that cannot be walked refuses the
+/// whole apply (its state, the folder); one that is not there, or not the folder the plan was made
+/// in (its identity, kept since plans record it: F19), is `changed`, nothing renamed. Every
+/// walk's handle is let go before this returns: nothing of the person's is held while renaming.
+fn reach_planned(env: &Env, plan: &PlanFile, rows: &[&SavedItem]) -> Result<HashMap<String, PathBuf>, Doc> {
+    let recorded: HashMap<String, (u64, u128)> = plan.folders.iter().map(|f| (plan::key(&f.dir), f.id)).collect();
+    // A contract-1 plan with no item ids binds nothing to its folders: no junction passed.
+    let strict = plan.contract == 1 && plan.folders.is_empty() && rows.iter().all(|i| i.id.is_none());
+    let mut at: HashMap<String, PathBuf> = HashMap::new();
+    let mut changed: Vec<J> = Vec::new();
+    for i in rows {
+        let k = plan::key(&i.dir);
+        if at.contains_key(&k) {
+            continue;
+        }
+        let reached = if strict { reach_strict(env, env.places, &i.dir) } else { reach(env, env.places, &i.dir) };
+        let why = match reached {
+            Ok(r) => {
+                at.insert(k.clone(), r.engine());
+                match recorded.get(&k) {
+                    Some(want) if r.identity() != Some(*want) => Some("its folder is not the folder the plan was made in"),
+                    _ => None,
+                }
+            }
+            Err(Unreached::Missing) => {
+                at.insert(k, i.dir.clone());
+                Some("its folder is no longer there")
+            }
+            Err(Unreached::Refused(code, state, os)) => return Err(unreached_doc("A folder of the plan", &i.dir, (code, state, os), "nothing was renamed")),
+        };
+        if let Some(why) = why {
+            changed.push(J::obj(vec![("path", path_j(&i.dir)), ("why", J::from(why))]));
+        }
+    }
+    if !changed.is_empty() {
+        return Err(Doc::fail("changed", "Some items changed since the plan was made, so nothing was renamed. Make a new plan.".into()).also("items", changed));
+    }
+    Ok(at)
+}
+
+/// The servers a batch's own folders may name (RENAME3-N-4): the person's (`Env::places`) and the
+/// servers of the batch's own roots, for THAT batch alone (its `undo` and `recover`), never as a
+/// known server for anything else (a new plan needs a drive letter mapped to the server, or the
+/// window's last folder there: F13). Only a batch the journal loaded vouches: one that reads and
+/// is `apply::sound` (its id is its file's; one `at`, and one `done` when kept, per item; failures
+/// and waiting items only of items it has; every folder a full path without `.` or `..`; every
+/// name one name; every item's folder under its own volume's root; a device name only with a file
+/// id): the shape this app's own writer gives, finished or interrupted. A batch refused for
+/// anything is never loaded, so it vouches for nothing. A root vouches only in a plain share form
+/// (`cli_guard::classify`).
+struct BatchPlaces<'a> {
+    base: &'a dyn Places,
+    own: Vec<String>,
+}
+
+impl<'a> BatchPlaces<'a> {
+    fn of(base: &'a dyn Places, b: &apply::Batch) -> BatchPlaces<'a> {
+        let own = b
+            .roots
+            .iter()
+            .filter_map(|r| match guard::classify(&r.dir) {
+                Ok(guard::Form::Share(server)) => Some(server),
+                _ => None,
+            })
+            .collect();
+        BatchPlaces { base, own }
+    }
+}
+
+impl Places for BatchPlaces<'_> {
+    fn remembered(&self) -> Vec<String> {
+        let mut v = self.base.remembered();
+        v.extend(self.own.iter().cloned());
+        v
+    }
+    fn connected(&self) -> Vec<String> {
+        self.base.connected()
+    }
+}
+
+/// Every folder of batch `b` the engine may open, reached right before `undo` or `recover` runs
+/// (audit A-Rename-2): its roots, each item's folder as the journal names it, and where the
+/// journal's word puts each item's folder now, with every item at its new name and in its
+/// temporary name. One that leads through a link, or to something that cannot be walked or
+/// probed, refuses the batch, nothing changed; one that is not there (a drive away, a folder
+/// renamed since) is the engine's to judge, as it always was. The engine opens the journal's own
+/// text in its `\\?\` form (`fsx::long`): the walk ran on exactly that form. A share path of the
+/// batch passes the path rule on the person's servers and on the servers of this batch's own
+/// roots (`BatchPlaces`).
+fn reach_batch(env: &Env, j: &Journal, b: &apply::Batch, then: &str) -> Result<(), Doc> {
+    let places = BatchPlaces::of(env.places, b);
+    // A batch with neither root nor item ids binds nothing to its folders: no junction passed.
+    let strict = b.roots.iter().all(|r| r.id.is_none()) && b.items.iter().all(|i| i.id.is_none());
+    let cur = if b.unfinished() { j.replay(b).0 } else { b.at.clone() };
+    let tos: Vec<String> = b.items.iter().map(|i| i.to.clone()).collect();
+    let temps: Vec<String> = b.items.iter().zip(&cur).map(|(i, c)| i.temp.clone().unwrap_or_else(|| c.clone())).collect();
+    let mut dirs: Vec<PathBuf> = b.roots.iter().map(|r| r.dir.clone()).collect();
+    dirs.extend(b.items.iter().map(|i| i.dir.clone()));
+    for names in [&cur, &tos, &temps] {
+        dirs.extend(apply::dirs_now(&b.items, names));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    for d in dirs.iter().filter(|d| seen.insert(plan::key(d))) {
+        let reached = if strict { reach_strict(env, &places, d) } else { reach(env, &places, d) };
+        match reached {
+            Ok(_) | Err(Unreached::Missing) => {}
+            Err(Unreached::Refused(code, state, os)) => return Err(unreached_doc("A folder of the batch", d, (code, state, os), then)),
+        }
+    }
+    Ok(())
+}
+
+/// The date taken of every photo in the listing, read through the guard before the order or the
+/// steps ask for it (audit B-Rename-1), so the scan's own read by name (the window's) never runs
+/// here: one folder at a time, reached (`reach`) and let go once its files are read; each file
+/// opened as itself by the walked folder's handle (`open_at`; on a share, `open_input` on the
+/// checked folder and the listed name), so a link is never opened and nothing is reached through
+/// a link swapped in on the way. A link entry, an online-only file, an item not in the plan and a
+/// folder that cannot be reached get no date (the modified date stands in, as for a photo without
+/// one).
+fn read_dates(env: &Env, l: &Listing) {
+    let mut by_folder: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (e, en) in l.entries.iter().enumerate() {
+        if en.is_dir || !crate::exif::may_have_date(&en.name) {
+            continue;
+        }
+        if en.in_source && scan::may_read_taken(en) {
+            by_folder.entry(en.folder).or_default().push(e as u32);
+        } else {
+            l.set_taken(e as u32, None);
+        }
+    }
+    for (f, entries) in by_folder {
+        let dir = &l.folders[f as usize].path;
+        let name = |e: u32| OsString::from(&l.entries[e as usize].name);
+        match reach(env, env.places, dir) {
+            Ok(Reached::Local(w)) => {
+                for e in entries {
+                    let t = w.folder().and_then(|h| guard::open_at(h, &name(e)).ok()).and_then(crate::exif::read_taken_from);
+                    l.set_taken(e, t);
+                }
+            }
+            Ok(Reached::Share(c)) => {
+                for e in entries {
+                    let file = guard::check_path(&c.shown().join(name(e)), &cwd(), env.places).ok().and_then(|f| guard::open_input(&f).ok());
+                    l.set_taken(e, file.and_then(crate::exif::read_taken_from));
+                }
+            }
+            Err(_) => entries.into_iter().for_each(|e| l.set_taken(e, None)),
+        }
+    }
 }
 
 // ---------- the document ----------
@@ -807,11 +1104,11 @@ fn refusal(r: Refusal, code: &'static str) -> Doc {
 fn presets(env: &Env) -> Result<Vec<crate::Preset>, Doc> {
     let file = env.config.join("prefs.json");
     let unread = |code: &'static str, state: &str| Doc::fail(code, "VibeRename's settings file (prefs.json) could not be read, so the presets are not known.".into()).also("state", state).also("path", path_j(&file));
-    let bytes = match read_own(&file, PREFS_CAP) {
+    let bytes = match read_own(&env.config, &[], "prefs.json", PREFS_CAP) {
         Ok(b) => b,
-        Err(ReadRefusal::Missing) => return Ok(Vec::new()),
-        Err(ReadRefusal::Io(e)) => return Err(unread("io", "unreadable").also("detail", core::os_words(&e))),
-        Err(r) => return Err(unread("refused", "unreadable").also("detail", r.word())),
+        Err(Unread::Missing) => return Ok(Vec::new()),
+        Err(Unread::Io(e)) => return Err(unread("io", "unreadable").also("detail", core::os_words(&e))),
+        Err(Unread::Refused(word)) => return Err(unread("refused", "unreadable").also("detail", word)),
     };
     serde_json::from_slice::<Prefs>(&bytes).map(|p| p.presets).map_err(|e| unread("io", "damaged").also("detail", e.to_string()))
 }
@@ -834,6 +1131,21 @@ struct PlanFile {
     items: Vec<SavedItem>,
     #[serde(default)]
     unreadable: Vec<PathBuf>,
+    /// The folders it renames in, each with its identity when the plan was made (F19: the plan
+    /// binds what its target looked like): `apply` walks each again and renames nothing when one
+    /// is not that folder now. Absent in plans made before it was kept: those are walked all the
+    /// same, and judged by their items' file ids alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<SavedFolder>,
+}
+
+/// A folder a plan renames in, as the walk found it when the plan was made.
+#[derive(Serialize, Deserialize)]
+struct SavedFolder {
+    /// As the plan's items name it (`SavedItem::dir`).
+    dir: PathBuf,
+    /// Its volume serial and file id (`fsx::handle_identity`, through the walk's handle).
+    id: (u64, u128),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -873,17 +1185,13 @@ struct SavedItem {
     #[serde(default)]
     lossy: bool,
     /// Why a row renames or keeps its name in a way `status` does not say (`row_flag`):
-    /// `no_exif`, `online_only`, `left_out`. Absent in contract 1's plans.
+    /// `no_exif`, `online_only`, `link`, `left_out`. Absent in contract 1's plans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     flag: Option<String>,
 }
 
 fn plans_dir(env: &Env) -> PathBuf {
     env.local_data.join("plans")
-}
-
-fn journal(env: &Env) -> Journal {
-    Journal::new(env.local_data.join("journal"))
 }
 
 fn now_ms() -> u128 {
@@ -913,8 +1221,8 @@ fn is_batch_id(s: &str) -> bool {
 }
 
 /// The plan id a file of the plans folder belongs to: `<id>.json`, `<id>.applied`, `<id>.lock`,
-/// or a mark's leftover temporary file `<id>.applied.<pid>-<n>.tmp` (`write_out`); None for
-/// anything else.
+/// or a mark's leftover temporary file `<id>.applied.<pid>-<n>.tmp` (written by builds before the
+/// marks went through the held folder's writer); None for anything else.
 fn plan_file_id(name: &str) -> Option<&str> {
     if let Some(id) = name.strip_suffix(".json").or_else(|| name.strip_suffix(".applied")).or_else(|| name.strip_suffix(".lock")) {
         return Some(id);
@@ -927,17 +1235,28 @@ fn plan_file_id(name: &str) -> Option<&str> {
 }
 
 /// Plans, their applied marks, and the marks' leftover locks and temporary files, made more than
-/// PLAN_DAYS ago go, by the time in their id (a lock still held cannot be removed and stays).
-fn prune_plans(dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+/// PLAN_DAYS ago go, by the time in their id (a lock still held cannot be removed and stays), and
+/// a temporary file of the held folder's writer left by a process killed mid-write (`~<12 hex
+/// digits>.tmp`) once it is a day old. All through the folder held as itself (`OwnFolder::prune`:
+/// each file opened as itself by the folder's handle and judged again there; a link, a folder or
+/// anything else is left alone; audit C-Rename-3).
+fn prune_plans(plans: &OwnFolder) {
     let cutoff = plan_cutoff();
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(id) = plan_file_id(&name) else { continue };
-        if is_plan_id(id) && plan_time(id).is_some_and(|ms| ms < cutoff) {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
+    let old = |n: &OsStr| n.to_str().and_then(plan_file_id).is_some_and(|id| is_plan_id(id) && plan_time(id).is_some_and(|ms| ms < cutoff));
+    let _ = plans.prune(&old, Duration::ZERO);
+    prune_own_temps(plans);
+}
+
+/// The held folder writer's temporary files (`OwnFolder::write`: `~<12 hex digits>.tmp`) left by a
+/// process killed mid-write, once a day old, through the folder held as itself (`OwnFolder::prune`:
+/// plain files only, each judged again through its own handle). No other name is touched.
+fn prune_own_temps(folder: &OwnFolder) {
+    let _ = folder.prune(&|n: &OsStr| n.to_str().is_some_and(own_temp_name), Duration::from_secs(86_400));
+}
+
+/// `~` and 12 hex digits, then `.tmp`: the held folder writer's temporary name.
+fn own_temp_name(s: &str) -> bool {
+    s.len() == 17 && s.starts_with('~') && s.ends_with(".tmp") && s[1..13].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A plan as this app writes it: its own id, every folder a full path without `.` or `..`, every
@@ -966,9 +1285,11 @@ fn status_word(s: Status) -> &'static str {
 }
 
 /// A row's flag (`SavedItem::flag`): a date taken was asked for and the modified date stood in
-/// (no EXIF date, or an online-only file not opened), or the row was left out (`--exclude`).
-fn row_flag(s: Status) -> Option<String> {
+/// (no EXIF date, an online-only file not opened, or a link: never opened, as that would open
+/// what it leads to), or the row was left out (`--exclude`).
+fn row_flag(s: Status, link: bool) -> Option<String> {
     match s {
+        Status::Fallback if link => Some("link".into()),
         Status::Fallback => Some("no_exif".into()),
         Status::Online => Some("online_only".into()),
         Status::Excluded => Some("left_out".into()),
@@ -1144,6 +1465,11 @@ fn plan_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
         Source::Items(_) => What::Both,
     });
     let listing = scan::scan(&source, hidden, &|| false).map_err(|e| scan_error(&e, &paths[0]))?;
+    // Dates taken, where the order or a step asks for them, read through the guard before
+    // anything asks (B-Rename-1): never by name, never from a link.
+    if sort == SortKey::Taken || compiled.iter().any(|c| c.needs_taken()) {
+        read_dates(env, &listing);
+    }
     let listing = Arc::new(listing);
     let view = ViewOpts { what, filter: filter.clone(), show_hidden: hidden, sort, asc: !descending };
     let order = scan::view(&listing, &view);
@@ -1173,6 +1499,27 @@ fn plan_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
     }
     if !moving.is_empty() {
         return Err(Doc::fail("refused", "A folder to rename holds VibeRename's own folders, which renaming would move; nothing was planned.".into()).also("items", moving));
+    }
+    // Each folder something is renamed in, reached as `apply` will reach it (`reach`: a folder
+    // that leads through a link, off this PC's own disks, ... is refused here already, so a plan
+    // apply would refuse is never made), with its identity for the plan (F19).
+    let mut folders: Vec<SavedFolder> = Vec::new();
+    let mut reached: HashSet<u32> = HashSet::new();
+    for r in pv.rows.iter().filter(|r| r.status.renames()) {
+        let f = l.entries[r.entry as usize].folder;
+        if !reached.insert(f) {
+            continue;
+        }
+        let dir = &l.folders[f as usize].path;
+        match reach(env, env.places, dir) {
+            Ok(at) => {
+                if let Some(id) = at.identity() {
+                    folders.push(SavedFolder { dir: dir.clone(), id });
+                }
+            }
+            Err(Unreached::Missing) => return Err(Doc::fail("not_found", "A folder of the plan is no longer there, so nothing was planned.".into()).also("path", path_j(dir))),
+            Err(Unreached::Refused(code, state, os)) => return Err(unreached_doc("A folder of the plan", dir, (code, state, os), "nothing was planned")),
+        }
     }
 
     // File ids of what is to be renamed, one listing per folder (as the journal takes them).
@@ -1205,6 +1552,8 @@ fn plan_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
                 "Inside VibeRename's own folders, which it does not rename".into()
             } else if r.status == Status::Excluded {
                 "left out".into()
+            } else if r.status == Status::Fallback && e.is_link {
+                "A link: not opened for a date taken, as that would open what it leads to, so its modified date was used".into()
             } else {
                 r.hint.clone()
             },
@@ -1212,12 +1561,13 @@ fn plan_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
             modified: e.modified,
             id,
             lossy: e.lossy,
-            flag: if own_rows.contains(&r.entry) { None } else { row_flag(r.status) },
+            flag: if own_rows.contains(&r.entry) { None } else { row_flag(r.status, e.is_link) },
         });
     }
 
     let dir = plans_dir(env);
-    prune_plans(&dir);
+    let Some(plans) = plans_folder(env, true)? else { return Err(own_refused("plans", &dir, WalkRefusal::Missing { at: 0 })) };
+    prune_plans(&plans);
     let id = format!("{:015}-{:05}", now_ms(), std::process::id() % 100_000);
     let file = dir.join(format!("{id}.json"));
     let (folder_src, list_src) = match &source {
@@ -1236,12 +1586,14 @@ fn plan_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
         steps,
         items,
         unreadable: l.unreadable.clone(),
+        folders,
     };
     let body = serde_json::to_vec_pretty(&saved).map_err(|e| Doc::fail("io", "The plan could not be saved.".into()).also("detail", e.to_string()))?;
     if body.len() as u64 > PLAN_CAP {
         return Err(Doc::fail("refused", "This plan is too big to be saved; plan a smaller folder or fewer items.".into()));
     }
-    prefs::write_atomic(&file, &body).map_err(|e| Doc::fail("io", "The plan could not be saved.".into()).also("path", path_j(&dir)).also("detail", core::os_words(&e)))?;
+    // Written whole by the held folder's writer (never replacing: the id is new).
+    plans.write(&format!("{id}.json"), &body, false).map_err(|e| Doc::fail("io", "The plan could not be saved.".into()).also("path", path_j(&dir)).also("detail", at_words(&e)))?;
 
     let count = |w: &str| saved.items.iter().filter(|i| i.status == w).count();
     let folder = match &source {
@@ -1323,8 +1675,10 @@ fn taken_now(renames: &[apply::Rename]) -> Vec<J> {
 
 /// The plan with this id, from the app's own plans folder only: the id is checked to be one
 /// (and not older than PLAN_DAYS, by the time in it) before it is joined to anything, and the
-/// file is read through the guard's capped reader (`read_own`, at most PLAN_CAP bytes).
-fn load_plan(arg: &OsStr, env: &Env) -> Result<PlanFile, Doc> {
+/// file is read through the plans folder held as itself (`OwnFolder::read_capped`: opened as
+/// itself by the folder's handle, at most PLAN_CAP bytes). With it, that held folder (for the
+/// plan's mark and lock).
+fn load_plan(arg: &OsStr, env: &Env) -> Result<(PlanFile, OwnFolder), Doc> {
     let Some(id) = arg.to_str().filter(|s| is_plan_id(s)) else {
         return Err(Doc::from(core::usage(&APP, None, "apply takes the id a plan printed (like 001795410101797-63196), not a path or anything else.", Some(arg))));
     };
@@ -1333,24 +1687,26 @@ fn load_plan(arg: &OsStr, env: &Env) -> Result<PlanFile, Doc> {
         return Err(gone());
     }
     let file = plans_dir(env).join(format!("{id}.json"));
-    let bytes = match read_own(&file, PLAN_CAP) {
+    let Some(plans) = plans_folder(env, false)? else { return Err(gone()) };
+    let bytes = match plans.read_capped(&format!("{id}.json"), PLAN_CAP) {
         Ok(b) => b,
         Err(ReadRefusal::Missing) => return Err(gone()),
         Err(ReadRefusal::Io(e)) => return Err(Doc::fail("io", "The plan could not be read.".into()).also("path", path_j(&file)).also("detail", core::os_words(&e))),
         Err(r) => return Err(Doc::fail("refused", "The plan file is not a regular file VibeRename can read, so nothing was renamed.".into()).also("state", r.word()).also("path", path_j(&file))),
     };
     match serde_json::from_slice::<PlanFile>(&bytes) {
-        Ok(p) if sound_plan(&p) && p.id == id => Ok(p),
+        Ok(p) if sound_plan(&p) && p.id == id => Ok((p, plans)),
         _ => Err(Doc::fail("refused", "That plan is damaged or was changed by hand, so nothing was renamed.".into()).also("path", path_j(&file))),
     }
 }
 
 /// A plan's applied mark, `<id>.applied`: `{"state": "claimed", "batch": <id>}` from before the
 /// first rename (the batch id chosen first, `apply::new_batch_id`), `{"state": "done", ...}` once
-/// the run ended. Written whole under a temporary name and moved into place (`write_out`), so a
-/// mark is there with its content or not at all (CLI round 5, RENAME-CLI-16): a fresh one with
-/// the move that never replaces (the claim itself), a claimed-again one replacing the old. The
-/// rule when a mark is there:
+/// the run ended. Written whole by the plans folder's writer (`OwnFolder::write`: a temporary file
+/// made by the held folder's handle, moved onto the name by it), so a mark is there with its
+/// content or not at all (CLI round 5, RENAME-CLI-16), and a link planted at its name is replaced,
+/// never written through (audit C-Rename-2): a fresh one with the move that never replaces (the
+/// claim itself), a claimed-again one replacing the old. The rule when a mark is there:
 /// - `done` is applied, for good;
 /// - `started` (written right before the engine runs, RENAME-V2-1) is applied, for good: its batch
 ///   may have been rolled back since, by `recover` or by the window, which knows no plans;
@@ -1362,12 +1718,17 @@ fn load_plan(arg: &OsStr, env: &Env) -> Result<PlanFile, Doc> {
 ///   undo), whether that batch finished, was undone, or waits for the window's recovery;
 /// - a mark that is empty, garbled or cannot be read counts as applied.
 ///
-/// While an apply runs, it holds `<id>.lock` open with no sharing (the system removes it when
-/// the process ends, however it ends): another apply of the plan is `busy`. A claim that ends
-/// before anything was renamed removes its mark (`Claim`'s drop), so the plan stays applicable.
+/// While an apply runs, it holds `<id>.lock` (the plans folder's lock file, `OwnFolder::lock`:
+/// made or opened as itself by the folder's handle, held with no sharing and deleted when the
+/// handle closes, however the process ends; a link planted there is refused, its target never
+/// deleted: audit C-Rename-4): another apply of the plan is `busy`. A claim that ends before
+/// anything was renamed removes its mark by the folder's handle (`Claim`'s drop), so the plan
+/// stays applicable. The plans folder stays held while the claim lives.
 struct Claim {
-    _lock: std::fs::File,
-    mark: PathBuf,
+    _lock: guard::Lock,
+    plans: OwnFolder,
+    /// The mark's name in the plans folder.
+    mark: String,
     batch: String,
     /// The run started: the mark stays (and says `done` once it ended).
     keep: bool,
@@ -1376,18 +1737,15 @@ struct Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = std::fs::remove_file(&self.mark);
+            let _ = guard::delete_at(self.plans.held(), OsStr::new(&self.mark));
         }
     }
 }
 
-/// The plan's `<id>.lock`, held with no sharing and deleted by the system when the handle closes
-/// (however the process ends): while it is held, the plan's mark is this process's to change.
-fn plan_lock(plans: &Path, id: &str) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    const WRITE_AND_DELETE: u32 = 0x4001_0000;
-    std::fs::OpenOptions::new().write(true).access_mode(WRITE_AND_DELETE).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(plans.join(format!("{id}.lock")))
+/// The plan's `<id>.lock` taken in the held plans folder (`OwnFolder::lock`): while it is held,
+/// the plan's mark is this process's to change.
+fn plan_lock(plans: &OwnFolder, id: &str) -> Result<guard::Lock, AtError> {
+    plans.lock(&format!("{id}.lock"))
 }
 
 /// `[{batch, folder, time}]` for these batches: what `error.items` names when a batch blocks.
@@ -1399,9 +1757,9 @@ fn batch_row(id: &str, folder: &str, time: u64) -> J {
     o! { "batch": id, "folder": folder, "time": rfc3339(time) }
 }
 
-fn claim(plans: &Path, id: &str, j: &Journal) -> Result<Claim, Doc> {
+fn claim(plans: OwnFolder, id: &str, j: &Journal) -> Result<Claim, Doc> {
     let busy = || Doc::fail("busy", "Another apply of this plan is running, so nothing was renamed.".into()).also("state", "running");
-    let io = |e: &std::io::Error| Doc::fail("io", "The plan could not be marked as applied, so nothing was renamed.".into()).also("detail", core::os_words(e));
+    let io = |e: &AtError| Doc::fail("io", "The plan could not be marked as applied, so nothing was renamed.".into()).also("detail", at_words(e));
     let applied = |batch: Option<&str>| {
         // A plan whose apply was cut short says so, with its batch for recover (CLI v2: it said
         // `done`); any other mark is a plan applied, its batch (when known) in detail for undo.
@@ -1414,15 +1772,21 @@ fn claim(plans: &Path, id: &str, j: &Journal) -> Result<Claim, Doc> {
             None => d,
         }
     };
-    let lock = match plan_lock(plans, id) {
-        Ok(f) => f,
-        Err(e) if e.raw_os_error() == Some(32) => return Err(busy()),
-        Err(e) => return Err(io(&e)),
+    let lock = match plan_lock(&plans, id) {
+        Ok(l) => l,
+        Err(AtError::Busy) => return Err(busy()),
+        Err(e @ AtError::Io(_)) => return Err(io(&e)),
+        // Something VibeRename did not make at the lock's name (a link, a folder, a file with
+        // another name): never followed, never deleted.
+        Err(e) => {
+            let at = plain_drive_path(plans.path()).join(format!("{id}.lock"));
+            return Err(Doc::fail("refused", "Something VibeRename did not make (a link, a folder or a hard link) is where this plan's lock file goes, so nothing was renamed.".into()).also("state", e.word()).also("path", path_j(&at)));
+        }
     };
-    let mark = plans.join(format!("{id}.applied"));
-    // The mark through the guard's capped reader (a link, a folder or a big file there is not
-    // read: an applied plan).
-    let fresh = match read_own(&mark, 4096) {
+    let mark = format!("{id}.applied");
+    // The mark opened as itself by the held folder's handle, capped (a link, a folder or a big
+    // file there is not read: an applied plan).
+    let fresh = match plans.read_capped(&mark, 4096) {
         Err(ReadRefusal::Missing) => true,
         Err(_) => return Err(applied(None)),
         Ok(bytes) => {
@@ -1442,11 +1806,11 @@ fn claim(plans: &Path, id: &str, j: &Journal) -> Result<Claim, Doc> {
     };
     let batch = apply::new_batch_id();
     let body = serde_json::to_vec_pretty(&o! { "state": "claimed", "batch": batch.clone() }).unwrap_or_default();
-    match write_out(&mark, &body, !fresh) {
-        Ok(()) => Ok(Claim { _lock: lock, mark, batch, keep: false }),
+    match apply::write_held(&plans, &mark, &body, !fresh) {
+        Ok(()) => Ok(Claim { _lock: lock, plans, mark, batch, keep: false }),
         // The no-replace move is the claim: losing it means another apply has the mark.
-        Err(Lost::Taken) => Err(busy()),
-        Err(Lost::Io(e)) => Err(io(&e)),
+        Err(AtError::Exists) => Err(busy()),
+        Err(e) => Err(io(&e)),
     }
 }
 /// The batches cut short (or being run by another process now) that touch these rows: every
@@ -1455,15 +1819,85 @@ fn claim(plans: &Path, id: &str, j: &Journal) -> Result<Claim, Doc> {
 /// refusal blocked every apply on every folder until a person opened the window). A finished batch
 /// that is claimed right now (the window undoing it: it still says done until its first save) is
 /// running too.
-fn blocking(j: &Journal, rows: &[&SavedItem]) -> (Vec<apply::Batch>, Vec<apply::Batch>) {
+///
+/// Judged in canonical form (RENAME3-N-8): the plan's paths are built from the folders `apply`
+/// walked (`engine_dir`), each batch is put in canonical form by the same walk
+/// (`canonical_batch`: every folder it names resolved to where the walk reaches, a junction onto a
+/// local drive judged by its target), so the same files met through a junction and through their
+/// own path are the same paths, and a folder inside another's is inside it. A batch that cannot be
+/// put in that form (a folder of it that cannot be walked) is counted as in the way.
+fn blocking(j: &Journal, rows: &[&SavedItem], engine_dir: &dyn Fn(&Path) -> PathBuf) -> (Vec<apply::Batch>, Vec<apply::Batch>) {
+    // The plan's rows on the folders walked, and where each ends up (a renamed folder moves what
+    // is in it), as the engine will run them.
+    let items: Vec<apply::Item> = rows.iter().map(|i| apply::Item { dir: engine_dir(&i.dir), from: i.from.clone(), to: i.to.clone(), is_dir: i.is_dir, temp: None, id: None, given_up: false }).collect();
+    let tos: Vec<String> = rows.iter().map(|i| i.to.clone()).collect();
+    let finals = apply::dirs_now(&items, &tos);
     let mut mine: HashSet<String> = HashSet::new();
-    for i in rows {
-        mine.insert(plan::key(&i.dir.join(&i.from)));
-        mine.insert(plan::key(&i.dir.join(&i.to)));
-        mine.insert(plan::key(&i.final_dir.join(&i.to)));
+    for (it, fin) in items.iter().zip(&finals) {
+        mine.insert(plan::key(&it.dir.join(&it.from)));
+        mine.insert(plan::key(&it.dir.join(&it.to)));
+        mine.insert(plan::key(&fin.join(&it.to)));
     }
-    let open: Vec<apply::Batch> = j.all().into_iter().filter(|b| (b.unfinished() || j.claimed(&b.id)) && apply::touches(b, &mine)).collect();
+    let open: Vec<apply::Batch> = j
+        .all()
+        .into_iter()
+        .filter(|b| (b.unfinished() || j.claimed(&b.id)) && j.canonical(b).is_none_or(|c| apply::touches(&c, &mine)))
+        .collect();
     open.into_iter().partition(|b| !j.live(&b.id))
+}
+
+/// A folder of a batch in canonical form (RENAME3-N-8), for judging overlaps only (nothing is
+/// opened but the walk's steps): on a drive, the path the walk reaches (`PERSON_WALK`: a junction
+/// onto a local drive judged by its target); a folder that is not there (renamed or moved by its
+/// batch, or since) is its nearest folder above that is there, with the rest of the text below it;
+/// a share, or a drive that leads to another machine, as its own text (no network contact to
+/// judge an overlap: such a folder is never the same as one on this PC's disks). None: a folder
+/// the walk refuses (a link on the way, a placeholder, an odd name, an error): not known.
+fn canonical_dir(dir: &Path) -> Option<PathBuf> {
+    if !matches!(guard::classify(dir), Ok(guard::Form::Drive)) {
+        return Some(dir.to_path_buf());
+    }
+    let mut up = dir.to_path_buf();
+    let mut below: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        let c = guard::check_path(&up, &cwd(), &guard::NoPlaces).ok()?;
+        match guard::walk(&c, PERSON_WALK) {
+            Ok(w) if w.is_folder() => {
+                let mut p = plain_drive_path(w.as_path());
+                p.extend(below.iter().rev());
+                return Some(p);
+            }
+            Err(WalkRefusal::Network) => return Some(dir.to_path_buf()),
+            Ok(_) | Err(WalkRefusal::Missing { .. } | WalkRefusal::NotAFolder) => {
+                let name = up.file_name()?.to_os_string();
+                below.push(name);
+                up = up.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// A batch in canonical form for judging overlaps (`Journal::with_canon`): each item's folder as
+/// `canonical_dir` gives it (the batch's own text where it recorded none other: an old or a
+/// window-written batch is resolved by the walk now); None when a folder of it cannot be told,
+/// which counts as overlapping everything.
+fn canonical_batch(b: &apply::Batch) -> Option<apply::Batch> {
+    let mut seen: HashMap<String, PathBuf> = HashMap::new();
+    let mut c = b.clone();
+    for it in &mut c.items {
+        let k = plan::key(&it.dir);
+        let dir = match seen.get(&k) {
+            Some(d) => d.clone(),
+            None => {
+                let d = canonical_dir(&it.dir)?;
+                seen.insert(k, d.clone());
+                d
+            }
+        };
+        it.dir = dir;
+    }
+    Some(c)
 }
 
 fn apply_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
@@ -1483,7 +1917,7 @@ struct Hooks<'h> {
 /// `apply <plan id>`: the plan carried out once, every check first (shared by plain `apply` and
 /// the detached copy of `start apply`).
 fn apply_plan(plan_arg: &OsStr, limit: usize, env: &mut Env, hooks: &mut Hooks) -> Result<Doc, Doc> {
-    let plan = load_plan(plan_arg, env)?;
+    let (plan, plans) = load_plan(plan_arg, env)?;
     if !plan.ready {
         return Err(Doc::fail("refused", "This plan is not ready (it has conflicts or invalid names, or nothing to rename), so nothing was renamed. Make a new plan once that is fixed.".into()).also("state", "not_ready"));
     }
@@ -1496,10 +1930,15 @@ fn apply_plan(plan_arg: &OsStr, limit: usize, env: &mut Env, hooks: &mut Hooks) 
             return Err(path_refused("plan's", p.as_os_str(), r));
         }
     }
-    let j = journal(env);
-    let mut claimed = claim(&plans_dir(env), &plan.id, &j)?;
+    let j = journal(env, true)?;
+    let mut claimed = claim(plans, &plan.id, &j)?;
     let rows: Vec<&SavedItem> = plan.items.iter().filter(|i| i.status == "rename").collect();
-    let (cut, running) = blocking(&j, &rows);
+    // Each planned folder reached right before anything opens it (A-Rename-1): walked from the
+    // drive down, as the plan made it, and the engine handed the path walked. Before the check of
+    // other batches, which judges by the folders walked (RENAME3-N-8).
+    let at = reach_planned(env, &plan, &rows)?;
+    let engine_dir = |d: &Path| at.get(&plan::key(d)).cloned().unwrap_or_else(|| d.to_path_buf());
+    let (cut, running) = blocking(&j, &rows, &engine_dir);
     if !cut.is_empty() {
         let cut: Vec<&apply::Batch> = cut.iter().collect();
         return Err(Doc::fail("refused", "An interrupted rename touches items of this plan (error.items names it), so nothing was renamed.".into()).also("state", "interrupted").also("items", batch_items(&cut)));
@@ -1510,7 +1949,7 @@ fn apply_plan(plan_arg: &OsStr, limit: usize, env: &mut Env, hooks: &mut Hooks) 
     }
     let (renames, seen): (Vec<apply::Rename>, Vec<apply::Seen>) = rows
         .iter()
-        .map(|i| (apply::Rename { dir: i.dir.clone(), from: i.from.clone(), to: i.to.clone(), is_dir: i.is_dir }, apply::Seen { size: i.size, modified: i.modified, id: i.id }))
+        .map(|i| (apply::Rename { dir: engine_dir(&i.dir), from: i.from.clone(), to: i.to.clone(), is_dir: i.is_dir }, apply::Seen { size: i.size, modified: i.modified, id: i.id }))
         .unzip();
 
     // The window's check right before its Rename, here for the whole plan: one item that is not
@@ -1554,14 +1993,15 @@ fn apply_plan(plan_arg: &OsStr, limit: usize, env: &mut Env, hooks: &mut Hooks) 
     // only when the engine says nothing was renamed.
     let started = serde_json::to_vec_pretty(&o! { "state": "started", "batch": claimed.batch.clone() }).unwrap_or_default();
     let unmarked = || Doc::fail("io", "The plan could not be marked as applied, so nothing was renamed.".into());
-    match write_out(&claimed.mark, &started, true) {
-        Ok(()) => {}
-        Err(Lost::Io(e)) => return Err(unmarked().also("detail", core::os_words(&e))),
-        Err(Lost::Taken) => return Err(unmarked()),
+    if let Err(e) = apply::write_held(&claimed.plans, &claimed.mark, &started, true) {
+        return Err(unmarked().also("detail", at_words(&e)));
     }
     claimed.keep = true;
     (hooks.begin)(&claimed.batch, renames.len());
-    let report = match apply::rename_as(&j, &claimed.batch, &plan.label, &renames, &mut *env.mover, hooks.progress) {
+    // The folders as the person typed them, where the walk reached them by another path (a junction
+    // on the way): recorded beside the walked ones, for the window's text check (RENAME3-N-8).
+    let typed: HashMap<String, PathBuf> = rows.iter().map(|i| (plan::key(&engine_dir(&i.dir)), i.dir.clone())).collect();
+    let report = match apply::rename_typed(&j, &claimed.batch, &plan.label, &renames, &|d| typed.get(&plan::key(d)).cloned(), &mut *env.mover, hooks.progress) {
         Ok(r) => r,
         // Nothing was renamed (the engine's words say why: the journal could not be written, or
         // the plan's names clash), and the engine leaves no batch in the journal for it: the mark
@@ -1575,10 +2015,10 @@ fn apply_plan(plan_arg: &OsStr, limit: usize, env: &mut Env, hooks: &mut Hooks) 
     // The run happened: the mark stays, and says `done`. One that cannot be updated stays
     // `claimed` with its batch, which the journal holds when anything moved: applied, still.
     let done = o! { "state": "done", "batch": claimed.batch.clone(), "plan": plan.id.clone(), "applied": rfc3339((now_ms() / 1000) as u64), "undo": undo.clone() };
-    let _ = write_out(&claimed.mark, &serde_json::to_vec_pretty(&done).unwrap_or_default(), true);
+    let _ = apply::write_held(&claimed.plans, &claimed.mark, &serde_json::to_vec_pretty(&done).unwrap_or_default(), true);
     let batch = claimed.batch.clone();
     drop(claimed);
-    let (result, renamed, failed) = apply_report(&plan, &rows, &report, limit);
+    let (result, renamed, failed) = apply_report(&plan, &rows, &report, limit, &engine_dir);
     if let Some(e) = report.unfinished {
         // Renamed, but the batch is not closed in the journal: it waits as interrupted, and
         // `recover` (or the window's next start) settles it.
@@ -1598,12 +2038,15 @@ fn apply_plan(plan_arg: &OsStr, limit: usize, env: &mut Env, hooks: &mut Hooks) 
 /// `failed` in item order), never read back from the journal. A plain value built here alone,
 /// so a detached run can write the same into its run file. Failed rows come first, so a cap
 /// (`--limit`) never hides one behind the renamed ones. Also the counts (renamed, failed).
-fn apply_report(plan: &PlanFile, rows: &[&SavedItem], report: &apply::Report, limit: usize) -> (J, usize, usize) {
+///
+/// `engine_dir` is the folder the engine was handed for a planned one (the path walked, which may
+/// spell it with the names as the volume stores them): the run's report names items by it.
+fn apply_report(plan: &PlanFile, rows: &[&SavedItem], report: &apply::Report, limit: usize, engine_dir: &dyn Fn(&Path) -> PathBuf) -> (J, usize, usize) {
     let moved: HashMap<String, &PathBuf> = report.moved.iter().map(|(a, b)| (plan::key(a), b)).collect();
     let mut why = report.failed.iter().map(|f| f.1.clone());
     let (mut ok_rows, mut failed_rows) = (Vec::new(), Vec::new());
     for i in rows {
-        let ok = moved.get(&plan::key(&i.dir.join(&i.from))).is_some_and(|to| to.file_name().is_some_and(|n| *n == *i.to));
+        let ok = moved.get(&plan::key(&engine_dir(&i.dir).join(&i.from))).is_some_and(|to| to.file_name().is_some_and(|n| *n == *i.to));
         let note = if ok { None } else { Some(why.next().unwrap_or_else(|| "not renamed".into())) };
         let row = o! {
             "from": path_j(&i.dir.join(&i.from)),
@@ -1634,16 +2077,22 @@ fn named_path(msg: &str, candidates: &[PathBuf]) -> Option<String> {
 }
 
 fn undo_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
-    let j = journal(env);
     // Always the batch named: never "the latest", which may be one the person made in the window.
     let a = &p.args[0];
     let Some(id) = a.to_str().filter(|s| is_batch_id(s)).map(String::from) else {
         return Err(Doc::from(core::usage(&APP, None, &format!("That is not a batch id ({EXE} history lists them; apply prints the one it made)."), Some(a))));
     };
     let limit = limit(p, ITEMS_LIMIT);
+    let j = journal(env, false)?;
+    // Every folder of the batch reached before the engine opens any (A-Rename-2); a batch that
+    // does not read is the engine's to refuse.
+    if let Some(b) = j.load(&id) {
+        reach_batch(env, &j, &b, "nothing was undone").map_err(|d| d.also("value", id.clone()))?;
+    }
     let r = match apply::undo(&j, &id, &mut *env.mover, &mut |_, _| {}) {
         Ok(r) => r,
         Err(e) if e.starts_with(apply::CLAIM_BLOCKED) => return Err(claim_blocked(&j, &id).also("value", id.clone()).also("detail", e)),
+        Err(e) if e.starts_with(apply::CLAIM_LINKED) => return Err(claim_linked(&j, &id).also("value", id.clone()).also("detail", e)),
         Err(e) => {
             let state = undo_state(&e);
             let (code, msg) = match state {
@@ -1796,8 +2245,14 @@ fn batch_state(j: &Journal, b: &apply::Batch) -> &'static str {
     }
 }
 
-/// The refusal when a batch's claim file is in the way (`apply::CLAIM_BLOCKED`, RENAME-V2-2): the
-/// file in `error.path`.
+/// The refusal when a link is where a batch's claim file goes (`apply::CLAIM_LINKED`, a held
+/// journal folder: RENAME3-N-7): `link`, the path in `error.path`.
+fn claim_linked(j: &Journal, id: &str) -> Doc {
+    Doc::fail("refused", "A link is where this batch's claim file goes; VibeRename never follows one, so nothing was changed.".into()).also("state", "link").also("path", path_j(&j.run_path(id)))
+}
+
+/// The refusal when something VibeRename did not make (a folder, a read-only file it cannot make
+/// writable) is where a batch's claim file goes (`apply::CLAIM_BLOCKED`): the file in `error.path`.
 fn claim_blocked(j: &Journal, id: &str) -> Doc {
     Doc::fail("refused", "Something VibeRename did not make (a folder or a read-only file) is where this batch's claim file goes, so nothing was changed.".into()).also("state", "claim_blocked").also("path", path_j(&j.run_path(id)))
 }
@@ -1810,20 +2265,24 @@ fn recover_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
     // Exactly one of the two: core's `one_of`.
     let end = if p.flag("--old-names") { apply::End::OldNames } else { apply::End::NewNames };
     let limit = limit(p, ITEMS_LIMIT);
-    let j = journal(env);
+    let j = journal(env, false)?;
     // A first look, read only, for the plain refusals; the engine looks again under its claim.
     match j.load(&id) {
         None if j.holds(&id) => return Err(Doc::fail("refused", "That batch's journal file is damaged, so nothing was changed.".into()).also("state", "damaged").also("value", id)),
         None => return Err(Doc::fail("not_found", "There is no batch with that id in the journal.".into()).also("value", id)),
         Some(b) if !b.unfinished() => return Err(Doc::fail("refused", "That batch was not interrupted, so there is nothing to recover; nothing was changed.".into()).also("state", batch_state(&j, &b)).also("value", id)),
-        Some(b) if j.live(&b.id) => return Err(Doc::fail("busy", "Another VibeRename is running this batch right now, so nothing was changed.".into()).also("state", "running").also("value", id)),
-        Some(_) => {}
+        // Whether another process runs it is the engine's claim to say (an exclusive open, the
+        // real lock), never a listing's guess (RENAME3-N-3).
+        // Every folder of the batch reached before the engine opens any (A-Rename-2).
+        Some(b) => reach_batch(env, &j, &b, "nothing was changed").map_err(|d| d.also("value", id.clone()))?,
     }
     let (r, undoing) = match apply::recover_to(&j, &id, end, &mut *env.mover, &mut |_, _| {}) {
         Ok(x) => x,
         Err(e) => {
             let d = if e.starts_with(apply::CLAIM_BLOCKED) {
                 claim_blocked(&j, &id)
+            } else if e.starts_with(apply::CLAIM_LINKED) {
+                claim_linked(&j, &id)
             } else if e.starts_with("Another VibeRename") {
                 Doc::fail("busy", "Another VibeRename is running this batch right now, so nothing was changed.".into()).also("state", "running")
             } else if e.starts_with("The interrupted batch is no longer") {
@@ -1880,14 +2339,14 @@ fn recover_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
 }
 
 fn history_cmd(p: &core::Parsed, env: &Env) -> Result<Doc, Doc> {
-    let j = journal(env);
     // An id and --all never come together: core's `not_together`.
     if let Some(a) = p.args.first() {
         let Some(id) = a.to_str().filter(|s| is_batch_id(s)).map(String::from) else {
             return Err(Doc::from(core::usage(&APP, None, "That is not a batch id.", Some(a))));
         };
-        return history_one(&j, &id, limit(p, ITEMS_LIMIT));
+        return history_one(&journal(env, false)?, &id, limit(p, ITEMS_LIMIT));
     }
+    let j = journal(env, false)?;
     let limit = limit(p, BATCHES_LIMIT);
     let all = p.flag("--all");
     let summaries: HashMap<String, apply::Summary> = apply::summaries(&j).into_iter().map(|s| (s.id.clone(), s)).collect();
@@ -1915,6 +2374,9 @@ fn history_cmd(p: &core::Parsed, env: &Env) -> Result<Doc, Doc> {
                 "kind": if b.state == apply::State::Undoing { "undo" } else { "rename" },
                 "items": b.items.len(),
                 "waiting": waiting,
+                // A listing's look, for showing only (RENAME3-N-3): true, false, or null when it
+                // cannot be told.
+                "going": j.claim_seen(&b.id),
             });
             continue;
         }
@@ -1983,6 +2445,7 @@ fn history_one(j: &Journal, id: &str, limit: usize) -> Result<Doc, Doc> {
             "folder": b.folder.clone(),
             "state": batch_state(j, &b),
             "kind": if b.state == apply::State::Undoing { "undo" } else { "rename" },
+            "going": if b.unfinished() { J::from(j.claim_seen(id)) } else { J::Bool(false) },
             "counts": o! { "items": b.items.len(), "new_names": renamed },
             "items": items,
             "items_total": items_total,
@@ -2275,29 +2738,40 @@ fn run_stamp() -> String {
 /// and form), ready, and not applied already (its mark, when there, still only `claimed`; `apply`
 /// itself judges that one). The cheap checks; `apply` repeats every check of its own.
 fn plan_usable(env: &Env, id: &str) -> Result<PlanFile, Doc> {
-    let plan = load_plan(OsStr::new(id), env)?;
+    let (plan, plans) = load_plan(OsStr::new(id), env)?;
     if !plan.ready {
         return Err(Doc::fail("refused", "This plan is not ready (it has conflicts or invalid names, or nothing to rename), so nothing was started.".into()).also("state", "not_ready"));
     }
-    let plans = plans_dir(env);
-    let mark = plans.join(format!("{}.applied", plan.id));
+    let mark = format!("{}.applied", plan.id);
     let field = |b: &[u8], k: &str| serde_json::from_slice::<serde_json::Value>(b).ok().and_then(|v| v.get(k).and_then(|s| s.as_str()).map(String::from));
-    match read_own(&mark, 4096) {
+    let running = || Doc::fail("busy", "This plan's apply is running right now, so nothing was started.".into()).also("state", "running");
+    match plans.read_capped(&mark, 4096) {
         Err(ReadRefusal::Missing) => Ok(plan),
         Ok(b) if field(&b, "state").as_deref() == Some("claimed") => Ok(plan),
-        // Its apply is under way right now (the batch run, or the plan's lock held: a read open of
-        // a lock held with no sharing is a sharing violation): busy, not applied already.
-        Ok(b) if field(&b, "state").as_deref() == Some("started") && (field(&b, "batch").is_some_and(|id| is_batch_id(&id) && journal(env).live(&id)) || lock_held(&plans, &plan.id)) => {
-            Err(Doc::fail("busy", "This plan's apply is running right now, so nothing was started.".into()).also("state", "running"))
+        // Its apply is under way right now (the batch run, or the plan's lock held): busy, not
+        // applied already.
+        Ok(b) if field(&b, "state").as_deref() == Some("started") => {
+            let live = match field(&b, "batch").filter(|id| is_batch_id(id)) {
+                Some(batch) => journal(env, false)?.live(&batch),
+                None => false,
+            };
+            if live || lock_held(&plans, &plan.id) { Err(running()) } else { Err(applied_already()) }
         }
-        _ => Err(Doc::fail("refused", "This plan was applied already: a plan is applied once. Make a new plan.".into()).also("state", "done")),
+        _ => Err(applied_already()),
     }
 }
 
-/// Is the plan's `<id>.lock` held by an apply now (`plan_lock`)? Looked at with a read open, which
-/// a lock held with no sharing refuses (32); nothing is made or taken.
-fn lock_held(plans: &Path, id: &str) -> bool {
-    matches!(std::fs::OpenOptions::new().read(true).open(plans.join(format!("{id}.lock"))), Err(e) if e.raw_os_error() == Some(32))
+/// `start`'s refusal of a plan applied already.
+fn applied_already() -> Doc {
+    Doc::fail("refused", "This plan was applied already: a plan is applied once. Make a new plan.".into()).also("state", "done")
+}
+
+/// Is the plan's `<id>.lock` held by an apply now (`plan_lock`)? The companion's own lock file,
+/// opened as itself by the held plans folder's handle (`open_at`: a link there is refused, never
+/// followed): a read open of a lock held with no sharing is a sharing violation (32). Nothing is
+/// made or taken.
+fn lock_held(plans: &OwnFolder, id: &str) -> bool {
+    matches!(guard::open_at(plans.held(), OsStr::new(&format!("{id}.lock"))), Err(ReadRefusal::Io(e)) if e.raw_os_error() == Some(32))
 }
 
 /// `start apply <plan id> [--limit N] [--out <run file> [--overwrite]]`: the plan checked as
@@ -2496,7 +2970,7 @@ fn detached(p: &core::Parsed, call: &core::Call, env: &mut Env) -> Doc {
 /// be about to take it. What `settle` did (`Rewritten`: settled now; `Ended`: it had ended), or
 /// None when the module refused.
 fn settle_dead(cfg: &runs::Config, host: &RunHost, id: &str) -> Option<runs::Settle> {
-    let j = journal(host.env);
+    let Ok(j) = journal(host.env, false) else { return None };
     let rewrite = |rf: &runs::RunFile| -> runs::Settled {
         let mut r = rebuild_run(&rf.doc, cfg).filter(|r| r.id == id)?;
         // What the journal says of the run's batch: interrupted only when it holds the batch and
@@ -2546,7 +3020,7 @@ fn status_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc
     }
     let not_ours = || Doc::fail("refused", "That is not a VibeRename run file.".into()).also("state", "not_run_file").also("path", path_j(&st.file));
     let r = rebuild_run(&st.run.doc, &cfg).ok_or_else(not_ours)?;
-    let j = journal(env);
+    let j = journal(env, false)?;
     let batch_state = r.batch.as_deref().map(|b| match j.load(b) {
         Some(batch) => batch_state(&j, &batch),
         None if j.holds(b) => "damaged",
@@ -2629,7 +3103,7 @@ fn stop_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
     let batch = r.and_then(|r| r.batch);
     let result = o! { "id": id.as_str(), "state": state.as_str(), "batch": batch.clone(), "ended_outside": ended_outside };
     // Its batch still waits as interrupted (stopped mid-way, ended from outside, killed): partial.
-    let j = journal(env);
+    let j = journal(env, false)?;
     match batch.filter(|b| j.load(b).is_some_and(|b| b.unfinished())) {
         Some(batch) => Ok(Doc::fail("partial", "The background apply ended between items; its batch waits as interrupted (error.items names it).".into()).also("state", "interrupted").also("items", J::Arr(vec![o! { "batch": batch.as_str() }])).with(result)),
         None => Ok(Doc::ok(result)),

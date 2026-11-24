@@ -10,11 +10,13 @@
 //! fails (locked, access denied, its new name taken since the preview) fails alone, and leaves
 //! nothing in a temporary name: whatever was parked for it goes back to its old name.
 
+use crate::cli_guard::{self as guard, AtError, OwnFolder, ReadRefusal};
 use crate::names::{self, fold};
 use crate::fsx::{self, RenameError};
 use crate::plan::{self, Move, Plan};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -320,6 +322,19 @@ pub struct Batch {
     /// next start's question says, with a way to give up on them (RVCD4-1). None otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
+    /// For a batch the command line wrote: each of its folders it reached through a junction, as
+    /// walked (`dir`, what the items record) and as the person typed it (`typed`), so the window's
+    /// text check of which batches touch which items (`touched`) also matches the spelling the
+    /// person used (RENAME3-N-8). Empty otherwise; readers before it was kept ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spellings: Vec<Spelling>,
+}
+
+/// A folder of a batch in two spellings (`Batch::spellings`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spelling {
+    pub dir: PathBuf,
+    pub typed: PathBuf,
 }
 
 /// Why an item was not reached.
@@ -387,6 +402,27 @@ impl Batch {
 
 pub struct Journal {
     dir: PathBuf,
+    store: Store,
+    /// How a batch is put in canonical form before overlaps between batches are judged (`touches`
+    /// callers, `blocked`): None (the window) compares the batches' own text; the command line gives
+    /// its walk (every folder resolved to the path the walk reaches, a junction onto a local drive
+    /// judged by its target), and None from it means "cannot be told" (counted as overlapping).
+    canon: Option<fn(&Batch) -> Option<Batch>>,
+}
+
+/// How a journal's files are reached.
+enum Store {
+    /// By their paths in `dir` (the window).
+    Path,
+    /// Through the journal folder held as itself (`cli_guard::own_folder`: walked from the drive
+    /// down, no link taken from the app's data folder on, held so it cannot be swapped): every
+    /// file is made, written, read, deleted and locked by the folder's handle, opened as itself,
+    /// so a link planted in the folder is refused, never followed (the command line's journal,
+    /// audit C-Rename-5, B-Rename-2). The window's log of a run and its claim file are never
+    /// opened to tell whether a run is going: a claim is seen in a folder listing (D-Rename-1).
+    Held(OwnFolder),
+    /// The journal folder is not there, and the reader does not make it: it holds nothing.
+    Absent,
 }
 
 /// Batches kept for History and Undo.
@@ -396,9 +432,61 @@ pub const KEEP: usize = 20;
 /// 20 ms apart).
 const LOG_TRIES: u32 = 10;
 
+/// The most of one batch file, or of one run's log, read through a held journal folder (the
+/// scanner's item limit at 4 KiB an item; the window reads its own uncapped).
+const JOURNAL_CAP: u64 = crate::scan::MAX_ITEMS as u64 * 4096;
+
+/// The most entries a held journal folder's listing reads (it keeps 20 batches and the unfinished
+/// ones, with their logs and claims).
+const JOURNAL_LIST: usize = 100_000;
+
+/// A held operation's refusal as an I/O error (Windows' own error as it is, else the guard's word).
+fn at_io(e: AtError) -> std::io::Error {
+    match e {
+        AtError::Io(e) => e,
+        other => std::io::Error::other(other.word()),
+    }
+}
+
+/// The journal folder is not there (a reader's journal, `Store::Absent`).
+fn absent() -> std::io::Error {
+    std::io::Error::from(std::io::ErrorKind::NotFound)
+}
+
 impl Journal {
     pub fn new(dir: PathBuf) -> Journal {
-        Journal { dir }
+        Journal { dir, store: Store::Path, canon: None }
+    }
+
+    /// The journal in the folder held as itself (`cli_guard::own_folder` of the app's data folder
+    /// and `journal`), or, with None, a journal folder that is not there (nothing in it; nothing
+    /// can be written to it). `dir` is the folder's path, for messages only.
+    pub fn held(dir: PathBuf, folder: Option<OwnFolder>) -> Journal {
+        Journal { dir, store: folder.map_or(Store::Absent, Store::Held), canon: None }
+    }
+
+    /// This journal with batches judged in canonical form for overlaps (`canon`).
+    pub fn with_canon(mut self, canon: fn(&Batch) -> Option<Batch>) -> Journal {
+        self.canon = Some(canon);
+        self
+    }
+
+    /// Batch `b` as overlaps are judged on this journal: itself (the window), or its canonical form
+    /// (`with_canon`); None when that cannot be told.
+    pub fn canonical<'b>(&self, b: &'b Batch) -> Option<std::borrow::Cow<'b, Batch>> {
+        match self.canon {
+            None => Some(std::borrow::Cow::Borrowed(b)),
+            Some(f) => f(b).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    /// The journal folder there to write in: made by path (the window), held already (`held`).
+    fn ready(&self) -> std::io::Result<()> {
+        match &self.store {
+            Store::Path => std::fs::create_dir_all(&self.dir),
+            Store::Held(_) => Ok(()),
+            Store::Absent => Err(absent()),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -415,8 +503,15 @@ impl Journal {
 
     /// Whole or not at all, flushed to disk before it counts.
     pub fn save(&self, b: &Batch) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
         let body = serde_json::to_vec(b).map_err(std::io::Error::other)?;
+        match &self.store {
+            // The same body under the same name, written whole by the held folder's writer (a
+            // temporary file made by the folder's handle, moved onto the name by it).
+            Store::Held(o) => return write_held(o, &format!("{}.json", b.id), &body, true).map_err(at_io),
+            Store::Absent => return Err(absent()),
+            Store::Path => {}
+        }
+        std::fs::create_dir_all(&self.dir)?;
         let path = self.json(&b.id);
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let r = (|| {
@@ -435,13 +530,26 @@ impl Journal {
     /// Does the journal hold batch `id`, in any state (its file, readable or not)? A batch that
     /// renamed nothing is removed (`rename`), so false means it never renamed anything.
     pub fn holds(&self, id: &str) -> bool {
-        self.json(id).exists()
+        match &self.store {
+            Store::Path => self.json(id).exists(),
+            // Looked at as itself: anything there but "nothing" counts (a file that cannot be
+            // read is held, as `exists` holds one).
+            Store::Held(o) => !matches!(guard::stat_at(o.held(), OsStr::new(&format!("{id}.json"))), Err(AtError::Missing)),
+            Store::Absent => false,
+        }
     }
 
     /// The batch `id`, when it reads and is one the app could have written (`sound`): anything
     /// else is damaged, counted as such and never run.
     pub fn load(&self, id: &str) -> Option<Batch> {
-        let b: Batch = serde_json::from_slice(&std::fs::read(self.json(id)).ok()?).ok()?;
+        let bytes = match &self.store {
+            Store::Path => std::fs::read(self.json(id)).ok()?,
+            // A regular file opened as itself by the folder's handle (a link there is not read),
+            // at most JOURNAL_CAP bytes.
+            Store::Held(o) => o.read_capped(&format!("{id}.json"), JOURNAL_CAP).ok()?,
+            Store::Absent => return None,
+        };
+        let b: Batch = serde_json::from_slice(&bytes).ok()?;
         sound(&b, id).then_some(b)
     }
 
@@ -455,9 +563,18 @@ impl Journal {
     /// about to probe the log when the run gets here (a checker thread descheduled between its
     /// two looks: the flake of `checks_from_other_handles_never_fail_a_run_or_a_claim`). The run
     /// holds the claim, so no other run can hold the log; the probe's handle is gone at once.
+    ///
+    /// Through a held folder (`held`) the old log is deleted by the folder's handle and the new one
+    /// made by it, never opened by name: a link planted at `<id>.log` is refused (`link`), never
+    /// truncated through (audit C-Rename-5). Made with no sharing at all.
     fn open_log(&self, b: &Batch) -> std::io::Result<Log> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
+        match &self.store {
+            Store::Held(o) => return held_log(o, &b.id),
+            Store::Absent => return Err(absent()),
+            Store::Path => {}
+        }
         let open = || std::fs::OpenOptions::new().create(true).write(true).truncate(true).share_mode(FILE_SHARE_READ).open(self.log_path(&b.id));
         let mut tries = 0;
         let file = loop {
@@ -481,8 +598,14 @@ impl Journal {
         self.claimed(id) || self.log_held(id)
     }
 
-    /// Is `id`'s log held open by a run right now?
+    /// Is `id`'s log held open by a run right now? Through a held folder never asked (false): that
+    /// look opens the log for writing, in the way of a window run about to open it (audit
+    /// D-Rename-1); the claim (`claimed`) tells a run of this build, and only a run of a build from
+    /// before claims holds its log without one.
     pub fn log_held(&self, id: &str) -> bool {
+        if !matches!(self.store, Store::Path) {
+            return false;
+        }
         match std::fs::OpenOptions::new().append(true).open(self.log_path(id)) {
             Ok(_) => false,
             Err(e) => e.raw_os_error() == Some(32), // ERROR_SHARING_VIOLATION
@@ -506,17 +629,30 @@ impl Journal {
     /// asked again a few times, 20 ms apart, before 32 is `Busy` (RENAME-V2-3). A 5 that stays is
     /// looked at (RENAME-V2-2): a read-only file there is made writable, an empty folder there is
     /// removed, once, and the claim tried again; what is still in the way is `Blocked`.
+    ///
+    /// Through a held folder (`held`) the claim is the guard's lock file (`OwnFolder::lock`): made
+    /// or opened as itself by the folder's handle, then held with no sharing and delete-on-close on
+    /// that same handle, so a link planted at `<id>.run` is never followed and its target never
+    /// deleted (as a plain open with delete-on-close would). The window's claim and this one shut
+    /// each other out alike (no sharing on either). A folder, a link or a hard link there is
+    /// `Blocked` (nothing is cleared through a held folder); a read-only file there is the guard's
+    /// to make writable, once.
     pub fn claim(&self, id: &str) -> Result<Claim, ClaimError> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
         const WRITE_AND_DELETE: u32 = 0x4001_0000; // GENERIC_WRITE | DELETE
         let path = self.run_path(id);
+        match &self.store {
+            Store::Held(o) => return held_claim(o, id, &path),
+            Store::Absent => return Err(ClaimError::Io(absent())),
+            Store::Path => {}
+        }
         let open = || std::fs::OpenOptions::new().write(true).access_mode(WRITE_AND_DELETE).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path);
         let mut tries = 0;
         let mut cleared = false;
         loop {
             match open() {
-                Ok(f) => return Ok(Claim(f)),
+                Ok(f) => return Ok(Claim(Hold::File(f))),
                 Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && tries < 5 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -553,10 +689,43 @@ impl Journal {
 
     /// Is batch `id` claimed by a process right now (`claim`)? A read open fails with a sharing
     /// violation exactly while a claim holds the file; one not there, or being deleted, is free.
+    ///
+    /// Through a held folder (`held`) the claim file is never opened (a handle on it, even for an
+    /// instant, is in the way of a window run taking its claim: audit D-Rename-1): it is looked
+    /// for in a folder listing (`claim_seen`), and anything but "no claim file" counts as claimed
+    /// (busy, never a guess that nothing runs). What a listing says is for showing and for
+    /// waiting only: the claim itself (`claim`, an exclusive open) is the lock, and the command
+    /// line's `undo` and `recover` leave the deciding to it.
     pub fn claimed(&self, id: &str) -> bool {
+        match &self.store {
+            Store::Path => {}
+            Store::Held(_) | Store::Absent => return self.claim_seen(id) != Some(false),
+        }
         match std::fs::OpenOptions::new().read(true).open(self.run_path(id)) {
             Ok(_) => false,
             Err(e) => e.raw_os_error() == Some(32),
+        }
+    }
+
+    /// Whether a run's claim on batch `id` is seen (for showing it: `history`'s `going`): by a
+    /// look by path (the window's), or through a held folder by a listing, never opening the claim
+    /// file: Some(false) when there is none; Some(true) when there is a plain file of that name
+    /// last written since this computer started (a claim file is deleted when its holder's handle
+    /// closes, however the process ends); None (not known) when the listing cannot be read, or
+    /// the name holds something else, or a file from before this computer started (a power cut's
+    /// leftover, most likely, but a clock step can make a live claim look so too).
+    pub fn claim_seen(&self, id: &str) -> Option<bool> {
+        match &self.store {
+            Store::Path => Some(self.claimed(id)),
+            Store::Held(o) => {
+                let name = format!("{id}.run");
+                let l = o.list(JOURNAL_LIST).ok()?;
+                let Some(e) = l.entries.iter().find(|e| e.name == *name) else { return Some(false) };
+                let boot = boot_time();
+                let since_boot = e.modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).is_some_and(|d| d.as_secs() + 10 >= boot);
+                (e.is_plain_file() && since_boot).then_some(true)
+            }
+            Store::Absent => Some(false),
         }
     }
 
@@ -564,23 +733,44 @@ impl Journal {
     /// ignored, the whole lines before it are not). "" when there is none; None when it is
     /// there but cannot be read.
     fn read_log(&self, id: &str) -> Option<String> {
-        match std::fs::read(self.log_path(id)) {
+        let read = match &self.store {
+            Store::Path => std::fs::read(self.log_path(id)).map_err(|e| e.kind() == std::io::ErrorKind::NotFound),
+            // Opened as itself by the folder's handle (a link there is not read), capped.
+            Store::Held(o) => o.read_capped(&format!("{id}.log"), JOURNAL_CAP).map_err(|e| matches!(e, ReadRefusal::Missing)),
+            Store::Absent => Err(true),
+        };
+        match read {
             Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
-            Err(_) => None,
+            Err(true) => Some(String::new()),
+            Err(false) => None,
+        }
+    }
+
+    /// One of the batch's files deleted (errors left alone, as the window's `remove_file`s): by
+    /// path, or by the held folder's handle (a link there is never deleted through: `delete_at`
+    /// refuses one).
+    fn delete(&self, name: &str) {
+        match &self.store {
+            Store::Path => {
+                let _ = std::fs::remove_file(self.dir.join(name));
+            }
+            Store::Held(o) => {
+                let _ = guard::delete_at(o.held(), OsStr::new(name));
+            }
+            Store::Absent => {}
         }
     }
 
     fn drop_log(&self, id: &str) {
-        let _ = std::fs::remove_file(self.log_path(id));
+        self.delete(&format!("{id}.log"));
     }
 
     /// The batch's files: its log, its file, and a claim file left behind (a claim that is held
     /// refuses the delete, harmlessly: its holder's handle removes it when it closes).
     pub fn remove(&self, id: &str) {
         self.drop_log(id);
-        let _ = std::fs::remove_file(self.json(id));
-        let _ = std::fs::remove_file(self.run_path(id));
+        self.delete(&format!("{id}.json"));
+        self.delete(&format!("{id}.run"));
     }
 
     /// Every batch on disk, newest first (ids sort by time).
@@ -592,11 +782,19 @@ impl Journal {
     /// garbled. Those are left exactly as they are (never written over, never pruned); start
     /// tells the user (C43). One pass over the files.
     fn read_all(&self) -> (Vec<Batch>, usize) {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return (Vec::new(), 0) };
-        let mut ids: Vec<String> = rd
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).map(String::from))
-            .collect();
+        let names: Vec<std::ffi::OsString> = match &self.store {
+            Store::Path => {
+                let Ok(rd) = std::fs::read_dir(&self.dir) else { return (Vec::new(), 0) };
+                rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect()
+            }
+            // The held folder's own listing, by its handle.
+            Store::Held(o) => match o.list(JOURNAL_LIST) {
+                Ok(l) => l.entries.into_iter().map(|e| e.name).collect(),
+                Err(_) => return (Vec::new(), 0),
+            },
+            Store::Absent => return (Vec::new(), 0),
+        };
+        let mut ids: Vec<String> = names.iter().filter_map(|n| n.to_str().and_then(|n| n.strip_suffix(".json")).map(String::from)).collect();
         ids.sort();
         ids.reverse();
         let mut damaged = 0;
@@ -647,7 +845,124 @@ impl Journal {
 }
 
 /// A batch held by this process (`Journal::claim`) while the handle lives.
-pub struct Claim(#[allow(dead_code)] std::fs::File);
+pub struct Claim(#[allow(dead_code)] Hold);
+
+/// What holds a claim: the window's file opened by path, or the guard's lock in a held folder.
+#[allow(dead_code)]
+enum Hold {
+    File(std::fs::File),
+    Lock(guard::Lock),
+}
+
+/// One of the app's own files written whole through its held folder (`OwnFolder::write`), asked
+/// again a few times, 20 ms apart, while another process holds the old file this instant without
+/// delete sharing (a scanner looking at a file just written): only then `Busy`. Also the command
+/// line's plan marks (src/cli.rs).
+pub fn write_held(o: &OwnFolder, name: &str, body: &[u8], replace: bool) -> Result<(), AtError> {
+    let mut tries = 0;
+    loop {
+        match o.write(name, body, replace) {
+            Err(AtError::Busy) if tries < LOG_TRIES => {}
+            r => return r,
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// `Journal::claim` through a held folder: the guard's lock file, asked again a few times while
+/// another process holds it this instant (a window's `claimed` look, a claim being let go) before
+/// it is `Busy`, as the window's claim does.
+fn held_claim(o: &OwnFolder, id: &str, path: &Path) -> Result<Claim, ClaimError> {
+    let name = format!("{id}.run");
+    let mut tries = 0;
+    loop {
+        match o.lock(&name) {
+            Ok(l) => return Ok(Claim(Hold::Lock(l))),
+            Err(AtError::Busy) if tries < 5 => {}
+            Err(AtError::Io(e)) if e.raw_os_error() == Some(5) && tries < 5 => {}
+            Err(AtError::Busy) => return Err(ClaimError::Busy),
+            // Something VibeRename did not make: a link (told apart by a look at it as itself: a
+            // junction answers "a folder" to the lock's open), a folder, a hard link. Never
+            // cleared through a held folder.
+            Err(AtError::NotAFile | AtError::Link | AtError::NotAFolder) => {
+                let link = guard::stat_at(o.held(), OsStr::new(&name)).is_ok_and(|e| e.is_link());
+                return Err(if link { ClaimError::Linked(path.to_path_buf()) } else { ClaimError::Blocked(path.to_path_buf()) });
+            }
+            Err(e) => return Err(ClaimError::Io(at_io(e))),
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A run's log made new inside the held journal folder, by the folder's handle (`NtCreateFile`
+/// with the folder as RootDirectory: never by path, nothing followed: FILE_CREATE never opens
+/// anything that is there, a link included), for writing, shared for READING ONLY, exactly as the
+/// window's log is (`open_log`: FILE_SHARE_READ): while a run goes, its log can be read (History,
+/// `history <id>`, a recovery's look) but not written, and the window's `log_held` look still
+/// sees it held. The name is judged by the guard's own rule for a new name (`check_new_name`: no
+/// separator, no stream, no odd or device name). The guard's `create_new_at` shares nothing, so
+/// this one is the app's own (DECISIONS: a share option for `create_new_at` is on the guard's
+/// wishlist).
+fn create_log_at(folder: &guard::Held, name: &OsStr) -> Result<std::fs::File, AtError> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile};
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, SYNCHRONIZE};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    guard::check_new_name(name).map_err(|_| AtError::Name)?;
+    let units: Vec<u16> = name.encode_wide().collect();
+    let bytes = (units.len() * 2) as u16;
+    let us = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: units.as_ptr() as *mut u16 };
+    let oa = OBJECT_ATTRIBUTES { Length: size_of::<OBJECT_ATTRIBUTES>() as u32, RootDirectory: folder.as_raw_handle(), ObjectName: &us, Attributes: OBJ_CASE_INSENSITIVE, SecurityDescriptor: std::ptr::null(), SecurityQualityOfService: std::ptr::null() };
+    // SAFETY: plain data, filled by the call.
+    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut h: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    // SAFETY: the name, the attributes and the held folder's handle live across the call; the new
+    // handle is owned by the File made from it below.
+    let status = unsafe {
+        NtCreateFile(&mut h, GENERIC_WRITE | SYNCHRONIZE, &oa, &mut io, std::ptr::null(), FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, std::ptr::null(), 0)
+    };
+    if status < 0 {
+        const COLLISION: i32 = 0xC000_0035_u32 as i32;
+        const SHARING: i32 = 0xC000_0043_u32 as i32;
+        return Err(match status {
+            COLLISION => AtError::Exists,
+            SHARING => AtError::Busy,
+            // SAFETY: a plain conversion of a status code.
+            s => AtError::Io(std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(s) } as i32)),
+        });
+    }
+    // SAFETY: a handle just made, owned by nothing else.
+    Ok(unsafe { std::fs::File::from_raw_handle(h as _) })
+}
+
+/// `Journal::open_log` through a held folder: the old log deleted by the folder's handle (a link
+/// there refused), the new one made new by it (`create_log_at`: never replacing, shared for reading
+/// as the window's log is), asked again a few times while another process has the old one open
+/// this instant.
+fn held_log(o: &OwnFolder, id: &str) -> std::io::Result<Log> {
+    let name = std::ffi::OsString::from(format!("{id}.log"));
+    let mut tries = 0;
+    loop {
+        let made = match guard::delete_at(o.held(), &name) {
+            Ok(()) | Err(AtError::Missing) => create_log_at(o.held(), &name),
+            Err(e) => Err(e),
+        };
+        match made {
+            Ok(f) => return Ok(Log::on(Box::new(f))),
+            // Held by another this instant, or deleted but not gone yet (a handle still open on it).
+            Err(AtError::Busy | AtError::Exists) if tries < LOG_TRIES => {}
+            Err(AtError::Io(e)) if e.raw_os_error() == Some(5) && tries < LOG_TRIES => {}
+            Err(e) => return Err(at_io(e)),
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
 
 /// Why a batch could not be claimed (`Journal::claim`).
 #[derive(Debug)]
@@ -657,8 +972,15 @@ pub enum ClaimError {
     /// Something VibeRename did not make is at the claim file's path and could not be cleared (a
     /// folder with something in it, a read-only file that stays so): that path.
     Blocked(PathBuf),
+    /// A link (a symbolic link, a junction) is at the claim file's path, in a held journal folder:
+    /// never followed, never cleared: that path.
+    Linked(PathBuf),
     Io(std::io::Error),
 }
+
+/// The start of the engine's sentence when a link is at a batch's claim file (`ClaimError::
+/// Linked`, a held journal folder only): the command line tells it by this.
+pub const CLAIM_LINKED: &str = "A link is in the way of this rename's journal";
 
 /// The start of the engine's sentence when a batch's claim file is in the way (`ClaimError::
 /// Blocked`): the command line tells it by this, the window shows the sentence.
@@ -671,6 +993,7 @@ fn take(j: &Journal, id: &str, busy: &str, gone: &str, nothing: &str) -> Result<
     j.claim(id).map_err(|e| match e {
         ClaimError::Busy => busy.to_string(),
         ClaimError::Blocked(p) => format!("{CLAIM_BLOCKED}: {} is a folder or a read-only file that VibeRename did not make, so nothing was changed. Remove it, then try again", p.display()),
+        ClaimError::Linked(p) => format!("{CLAIM_LINKED}: {} is a link, which VibeRename never follows, so nothing was changed", p.display()),
         ClaimError::Io(_) if !j.holds(id) => gone.to_string(),
         ClaimError::Io(e) => format!("{nothing}: the journal could not be written ({e})"),
     })
@@ -758,6 +1081,7 @@ pub fn sound(b: &Batch, id: &str) -> bool {
         && b.waiting.as_ref().is_none_or(|w| w.items.iter().all(|&k| k < n))
         && b.at.iter().all(|a| journal_name(a))
         && bound
+        && b.spellings.iter().all(|s| plain(&s.dir) && plain(&s.typed))
         && b.items.iter().all(|it| {
             plain(&it.dir)
                 && journal_name(&it.from)
@@ -1188,6 +1512,12 @@ pub fn new_batch_id() -> String {
 /// its plan's applied mark before the first rename, so a later look at the journal tells whether
 /// that run ever started (src/cli.rs `claim`).
 pub fn rename_as(j: &Journal, id: &str, folder: &str, renames: &[Rename], mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+    rename_typed(j, id, folder, renames, &|_| None, mover, progress)
+}
+
+/// `rename_as` with `typed`: for a folder the renames name, the spelling the person typed when it
+/// differs (the command line hands the engine the folders it walked: `Batch::spellings`).
+pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], typed: &dyn Fn(&Path) -> Option<PathBuf>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
     let mut items: Vec<Item> = renames.iter().filter(|r| r.from != r.to).map(|r| Item { dir: r.dir.clone(), from: r.from.clone(), to: r.to.clone(), is_dir: r.is_dir, temp: None, id: None, given_up: false }).collect();
     if items.is_empty() {
         return Ok(Report::default());
@@ -1196,17 +1526,26 @@ pub fn rename_as(j: &Journal, id: &str, folder: &str, renames: &[Rename], mover:
     // claim, `Journal::claim`): a recovery started meanwhile (another window's start, the
     // command line's recover) is told it is busy instead of rewriting it.
     let journal_err = |e: std::io::Error| format!("Nothing was renamed: the journal could not be written ({e})");
-    std::fs::create_dir_all(j.dir()).map_err(journal_err)?;
+    j.ready().map_err(journal_err)?;
     let _claim = j.claim(id).map_err(|e| match e {
         ClaimError::Io(e) => journal_err(e),
         ClaimError::Busy => "Nothing was renamed: another VibeRename holds this batch".to_string(),
         ClaimError::Blocked(p) => format!("Nothing was renamed: {} is in the way of the journal", p.display()),
+        ClaimError::Linked(p) => format!("Nothing was renamed: {} is a link in the way of the journal", p.display()),
     })?;
     fill_ids(&mut items);
     let at: Vec<String> = items.iter().map(|i| i.from.clone()).collect();
     let n = items.len();
     let roots = roots_of(&items);
-    let mut b = Batch { id: id.to_string(), time: unix_now(), folder: folder.to_string(), state: State::Running, items, at, failed: HashMap::new(), done: vec![false; n], boot: 0, roots, partly: false, given_up: false, waiting: None };
+    let mut spellings: Vec<Spelling> = Vec::new();
+    for it in &items {
+        if let Some(t) = typed(&it.dir).filter(|t| plan::key(t) != plan::key(&it.dir) && plain(t))
+            && !spellings.iter().any(|s| plan::key(&s.dir) == plan::key(&it.dir))
+        {
+            spellings.push(Spelling { dir: it.dir.clone(), typed: t });
+        }
+    }
+    let mut b = Batch { id: id.to_string(), time: unix_now(), folder: folder.to_string(), state: State::Running, items, at, failed: HashMap::new(), done: vec![false; n], boot: 0, roots, partly: false, given_up: false, waiting: None, spellings };
     let mut cur = b.at.clone();
     let want: Vec<(usize, String)> = b.items.iter().enumerate().map(|(i, it)| (i, it.to.clone())).collect();
     // Nothing was renamed when the run could not start (its journal not written, or its log not
@@ -1242,12 +1581,15 @@ pub fn rename_as(j: &Journal, id: &str, folder: &str, renames: &[Rename], mover:
 pub fn undo_blocked(j: &Journal, id: &str) -> Option<String> {
     let all = j.all();
     let Some(pos) = all.iter().position(|b| b.id == id) else { return Some("This batch is no longer in the history".into()) };
-    blocked(&all, pos, &|id| j.live(id))
+    blocked(&all, pos, &|id| j.live(id), &|b| j.canonical(b))
 }
 
 /// Why `all[pos]` cannot be undone (`all` newest first), if it cannot. `live`: is that batch
 /// being run right now (by another VibeRename)?
-fn blocked(all: &[Batch], pos: usize, live: &dyn Fn(&str) -> bool) -> Option<String> {
+///
+/// `canon`: each batch as overlaps are judged (`Journal::canonical`); a batch that cannot be put
+/// in that form overlaps every other (never a guess that nothing is in the way).
+fn blocked<'b>(all: &'b [Batch], pos: usize, live: &dyn Fn(&str) -> bool, canon: &dyn Fn(&'b Batch) -> Option<std::borrow::Cow<'b, Batch>>) -> Option<String> {
     let b = &all[pos];
     let given_up = b.given_up_count();
     // A batch with items given up on says so, never "Already undone" or "Nothing of it is left to
@@ -1262,10 +1604,14 @@ fn blocked(all: &[Batch], pos: usize, live: &dyn Fn(&str) -> bool) -> Option<Str
     if !(0..b.items.len()).any(|i| b.to_undo(i)) {
         return Some(if given_up == 0 { "Nothing of it is left to undo".into() } else { given_up_why(given_up, false) });
     }
-    let mine = touched(b);
+    let mine = canon(b).map(|c| touched(&c));
     for newer in all[..pos].iter().filter(|n| n.state != State::Undone) {
-        let theirs = touched(newer);
-        if overlaps(&mine, &theirs) {
+        let theirs = canon(newer).map(|c| touched(&c));
+        let touch = match (&mine, &theirs) {
+            (Some(a), Some(t)) => overlaps(a, t),
+            _ => true,
+        };
+        if touch {
             if newer.unfinished() && live(&newer.id) {
                 return Some("Another VibeRename is renaming these items right now".into());
             }
@@ -1358,7 +1704,7 @@ pub fn summaries(j: &Journal) -> Vec<Summary> {
                 given_up: b.given_up_count(),
                 given_up_at,
                 left: b.state != State::Undone && (0..b.items.len()).any(|k| b.to_undo(k)),
-                blocked: blocked(&all, i, &|id| j.live(id)),
+                blocked: blocked(&all, i, &|id| j.live(id), &|b| j.canonical(b)),
             }
         })
         .collect()
@@ -1366,6 +1712,26 @@ pub fn summaries(j: &Journal) -> Vec<Summary> {
 
 /// Every path a batch's renamed items had or have (case-blind keys).
 fn touched(b: &Batch) -> HashSet<String> {
+    let mut s = touched_as_written(b);
+    // Each path under a folder the batch also knows in the person's spelling (`spellings`), in
+    // that spelling too: the window's text check meets the junction's spelling it was typed in.
+    if !b.spellings.is_empty() {
+        let mut more = Vec::new();
+        for p in &s {
+            for sp in &b.spellings {
+                let (w, t) = (plan::key(&sp.dir), plan::key(&sp.typed));
+                if let Some(rest) = p.strip_prefix(w.as_str()).filter(|r| r.is_empty() || r.starts_with('\\')) {
+                    more.push(format!("{t}{rest}"));
+                }
+            }
+        }
+        s.extend(more);
+    }
+    s
+}
+
+/// `touched` by the batch's own recorded text.
+fn touched_as_written(b: &Batch) -> HashSet<String> {
     let dirs = dirs_now(&b.items, &b.at);
     let mut s = HashSet::new();
     if b.unfinished() {
@@ -1505,7 +1871,7 @@ pub fn undo(j: &Journal, id: &str, mover: &mut dyn Mover, progress: &mut dyn FnM
     let _claim = take(j, id, "Another VibeRename is undoing or recovering this rename right now", "This batch is no longer in the history", "Nothing was undone")?;
     let all = j.all();
     let Some(pos) = all.iter().position(|b| b.id == id) else { return Err("This batch is no longer in the history".into()) };
-    if let Some(why) = blocked(&all, pos, &|id| j.live(id)) {
+    if let Some(why) = blocked(&all, pos, &|id| j.live(id), &|b| j.canonical(b)) {
         return Err(why);
     }
     let mut b = all[pos].clone();

@@ -230,14 +230,23 @@ pub fn is_dir(path: &Path) -> bool {
 
 /// What folder `dir` names right now (a link on the way followed): its volume serial and 128-bit
 /// file id (FILE_ID_INFO). None when the volume has no stable ids (FAT, exFAT), either is zero,
-/// or it cannot be read: unknown, never "the same as" anything (RIN4-6).
+/// or it cannot be read: unknown, never "the same as" anything (RIN4-6). Opened in its `\\?\`
+/// form, as every other call here opens a path: Windows' plain-path rewriting would drop a
+/// folder name's trailing dot or space and name its neighbour (`C:\t\j.` read as the junction
+/// `C:\t\j`: audit A-Rename-3).
 pub fn identity(dir: &Path) -> Option<(u64, u128)> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(dir)).ok()?;
+    handle_identity(&f)
+}
+
+/// `identity` of a folder or file already open (a handle the caller holds, such as a folder the
+/// command line's walk holds: nothing is opened by name).
+pub fn handle_identity(open: &dyn std::os::windows::io::AsRawHandle) -> Option<(u64, u128)> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW};
     const FILE_SUPPORTS_OPEN_BY_FILE_ID: u32 = 0x0100_0000;
-    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
-    let h = f.as_raw_handle();
+    let h = open.as_raw_handle();
     let mut flags = 0u32;
     // SAFETY: an open handle; only the flags are asked for.
     if unsafe { GetVolumeInformationByHandleW(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) } == 0
@@ -351,6 +360,7 @@ impl Volume {
 /// Every entry of `dir` with its file id, which stays with the file through a rename: what
 /// recovery matches files by when the journal's log lost lines (a power cut). None when the
 /// volume has no stable ids (FAT and exFAT ids follow the directory entry) or `dir` cannot be read.
+/// Opened in its `\\?\` form, as `identity` (A-Rename-3).
 pub fn ids(dir: &Path) -> Option<Vec<(String, u128)>> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -359,7 +369,7 @@ pub fn ids(dir: &Path) -> Option<Vec<(String, u128)>> {
     };
     const FILE_SUPPORTS_OPEN_BY_FILE_ID: u32 = 0x0100_0000;
     const ERROR_NO_MORE_FILES: i32 = 18;
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(dir)).ok()?;
     let h = f.as_raw_handle();
     let mut flags = 0u32;
     if unsafe { GetVolumeInformationByHandleW(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) } == 0

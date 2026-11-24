@@ -39,9 +39,17 @@ pub fn may_have_date(name: &str) -> bool {
     )
 }
 
-/// The date taken of the file at `path`, if it has one.
+/// The date taken of the file at `path`, if it has one. Opened in its `\\?\` form (as every path
+/// of the engine is, `fsx::long`): Windows' plain-path rewriting would drop a folder name's
+/// trailing dot or space and open a neighbour's file (audit A-Rename-3).
 pub fn read_taken(path: &Path) -> Option<Stamp> {
-    let f = std::fs::File::open(path).ok()?;
+    let f = std::fs::File::open(crate::fsx::verbatim(path)).ok()?;
+    read_taken_from(f)
+}
+
+/// The date taken of a file already opened (the command line opens it through its path guard,
+/// as itself, never following a link: src/cli.rs).
+pub fn read_taken_from(f: std::fs::File) -> Option<Stamp> {
     taken(&mut FileSource(f))
 }
 

@@ -69,15 +69,33 @@ impl Listing {
     }
 
     /// EXIF DateTimeOriginal, read on first ask and kept. An online-only file is never read
-    /// (X15WFS-3: OneDrive would download the whole photo just to show the preview): None.
+    /// (X15WFS-3: OneDrive would download the whole photo just to show the preview): None. Nor is
+    /// a link (a symbolic link or junction listed in the folder): opening it would open its target,
+    /// which may be on another drive or on a share (a network contact with the person's sign-in;
+    /// audit B-Rename-1): None, so it sorts and dates by its modified date, as a photo without a
+    /// date does.
     pub fn taken(&self, e: u32) -> Option<Stamp> {
         let en = &self.entries[e as usize];
-        *en.taken.get_or_init(|| if !en.is_dir && !en.online && exif::may_have_date(&en.name) { exif::read_taken(&self.path(e)) } else { None })
+        *en.taken.get_or_init(|| if may_read_taken(en) { exif::read_taken(&self.path(e)) } else { None })
+    }
+
+    /// The date taken of entry `e` as read by someone else (the command line reads it through its
+    /// path guard, src/cli.rs), kept as if `taken` had read it; a date already read stays. Only an
+    /// entry `may_read_taken` allows takes one: any other keeps None.
+    pub fn set_taken(&self, e: u32, taken: Option<Stamp>) {
+        let en = &self.entries[e as usize];
+        let _ = en.taken.set(if may_read_taken(en) { taken } else { None });
     }
 
     pub fn source_count(&self) -> usize {
         self.entries.iter().filter(|e| e.in_source).count()
     }
+}
+
+/// Whether an entry's date taken may be read from its file: a file (no folder, no link), not
+/// online-only, of a kind that has one.
+pub fn may_read_taken(en: &Entry) -> bool {
+    !en.is_dir && !en.is_link && !en.online && exif::may_have_date(&en.name)
 }
 
 impl Entry {
