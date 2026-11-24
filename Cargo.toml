@@ -17,6 +17,15 @@ doctest = false
 name = "viberename"
 path = "src/main.rs"
 
+# The command line for scripts and AI agents (src/cli.rs), a console program installed beside the
+# window as VibeRename-cli.exe. No test build of its own (review RRAB-1: no unit-test build around
+# a file under src/ but the window exe's); tests/pe.rs checks this table.
+[[bin]]
+name = "viberename-cli"
+path = "src/cli_main.rs"
+test = false
+bench = false
+
 [features]
 # Startup hooks for measurements and live checks (VIBERENAME_DEV_*). Never in a shipped build.
 dev-hooks = []

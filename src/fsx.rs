@@ -254,6 +254,51 @@ pub fn identity(dir: &Path) -> Option<(u64, u128)> {
     (info.VolumeSerialNumber != 0 && id != 0).then_some((info.VolumeSerialNumber, id))
 }
 
+/// `p` (absolute) in its `\\?\` form, built from its own pieces (never through a lossy string, so
+/// a name that is not valid Unicode stays itself): `\\?\C:\x`, `\\?\UNC\server\share\x`; a path
+/// already in a `\\?\` or `\\.\` form as it is.
+pub fn verbatim(p: &Path) -> PathBuf {
+    let b = p.as_os_str().as_encoded_bytes();
+    if b.starts_with(br"\\?\") || b.starts_with(br"\\.\") {
+        return p.to_path_buf();
+    }
+    let mut out = std::ffi::OsString::new();
+    if b.starts_with(br"\\") {
+        out.push(r"\\?\UNC\");
+        // SAFETY: the two bytes cut off are ASCII backslashes, so the rest starts on a character.
+        out.push(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[2..]) });
+    } else {
+        out.push(r"\\?\");
+        out.push(p.as_os_str());
+    }
+    PathBuf::from(out)
+}
+
+/// The path the file system gives the folder or file `p` names now (`GetFinalPathNameByHandleW`):
+/// junctions, symbolic links, mounted folders, `subst` drives, 8.3 short names, case and the
+/// `\\?\` form all resolved to one spelling (`\\?\C:\...` or `\\?\UNC\...`). None when it cannot be
+/// opened. What "is this inside that folder" is decided by, never the text typed (CLI round 4, A7).
+pub fn final_path(p: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetFinalPathNameByHandleW};
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(p)).ok()?;
+    let mut buf = vec![0u16; 512];
+    for _ in 0..3 {
+        // SAFETY: an open handle and a buffer of the length given; flags 0: the normalised DOS name.
+        let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+        }
+        buf.resize(n + 1, 0);
+    }
+    None
+}
+
 /// The serial number of the volume `dir` is on now, read from the nearest folder on its way up
 /// that opens (a folder gone from a drive still names that drive). Unlike `identity` it is there
 /// on FAT and exFAT too: another stick or card at the same letter has another serial (RVC3-3).

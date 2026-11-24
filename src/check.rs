@@ -30,6 +30,10 @@ pub const ISSUER: &str = "Certum Code Signing 2021 CA";
 pub const EXE: &str = "VibeRename.exe";
 /// The uninstaller beside an installed exe.
 pub const UNINSTALLER: &str = "uninstall.exe";
+/// The command line beside an installed exe (src/cli_main.rs). Compared only when the running
+/// version's entry in the release list names it: every release before it had none, and those
+/// are judged exactly as before.
+pub const CLI: &str = "VibeRename-cli.exe";
 /// The most a release list (or its signature) may be.
 pub const LIST_CAP: usize = 256 * 1024;
 /// The longest the whole fetch may take, the list and its signature together (review RAB-3).
@@ -431,8 +435,9 @@ pub fn replaced_rows(release: &Release, local: &Local) -> Rows {
 /// The Signature row: Windows' answer for every file, the worst first.
 pub fn signature_row(publisher: &str, files: &[File]) -> Row {
     // A loose copy (review AF2-3): no uninstaller beside the exe, so the exe alone is judged,
-    // as in a portable copy.
-    let files: Vec<&File> = files.iter().filter(|f| !(f.name == UNINSTALLER && f.sig == Sig::Missing)).collect();
+    // as in a portable copy. No command line beside it (an install from before it shipped, or a
+    // loose copy): judged without it, as before; the Files row says when the release has one.
+    let files: Vec<&File> = files.iter().filter(|f| !((f.name == UNINSTALLER || f.name == CLI) && f.sig == Sig::Missing)).collect();
     if let Some((f, why)) = files.iter().find_map(|f| if let Sig::Broken(w) = &f.sig { Some((f, w)) } else { None }) {
         return row(Dot::Danger, format!("{}'s signature is broken: {why}.", called_first(&f.name)));
     }
@@ -477,11 +482,14 @@ pub fn files_row(running: &str, local: &Local, list: &List) -> Row {
         return row(Dot::Warn, format!("Version {running} isn't in the release list (a build that wasn't published, say), so the files weren't compared."));
     };
     let fix = if local.portable { "Get a fresh copy from the website; your settings stay." } else { "Reinstall it from the website; your settings stay." };
+    // The command line is compared only when this release's entry names it (every release
+    // before it shipped has none): without it, the row is exactly what it was before.
+    let compared: Vec<&File> = local.files.iter().filter(|f| f.name != CLI || entry.contains_key(CLI)).collect();
     let mut differ = Vec::new();
     let mut missing = Vec::new();
     let mut unreadable = Vec::new();
     let mut unlisted = Vec::new();
-    for f in &local.files {
+    for f in compared.iter().copied() {
         match (&f.hash, entry.get(&f.name)) {
             (Hash::Missing, _) => missing.push(f.name.clone()),
             (Hash::Unreadable(why), _) => unreadable.push((f.name.clone(), why.clone())),
@@ -490,10 +498,10 @@ pub fn files_row(running: &str, local: &Local, list: &List) -> Row {
             _ => {}
         }
     }
-    // A loose copy (review AF2-2): an installed exe copied out without its uninstaller. When the
-    // uninstaller is all that's missing, the exe alone is compared, and a match is fine; an exe
-    // that doesn't match is a danger as before.
-    let loose = differ.is_empty() && missing == [UNINSTALLER];
+    // A loose copy (review AF2-2): an installed exe copied out without its uninstaller (and so
+    // without the command line beside it). When those are all that's missing, the exe alone is
+    // compared, and a match is fine; an exe that doesn't match is a danger as before.
+    let loose = differ.is_empty() && missing.first().is_some_and(|m| m == UNINSTALLER) && missing.iter().all(|m| m == UNINSTALLER || m == CLI);
     if loose {
         missing.clear();
     }
@@ -525,10 +533,13 @@ pub fn files_row(running: &str, local: &Local, list: &List) -> Row {
     if !unlisted.is_empty() {
         return row(Dot::Warn, format!("The release list has nothing for {} in {running}, so it wasn't compared.", and(&unlisted)));
     }
-    match local.files.as_slice() {
+    match compared.as_slice() {
         [one] => row(Dot::Ok, format!("{} matches release {running}.", one.name)),
-        [exe, _] if loose => row(Dot::Ok, format!("{} matches release {running}. No uninstaller beside it, so only the exe was compared.", exe.name)),
+        // The command line beside it was there and compared too: said so (CLI round 3, A6).
+        [exe, _, cli] if loose && matches!(cli.hash, Hash::Sha256(_)) => row(Dot::Ok, format!("{} and {} match release {running}. No uninstaller beside them, so it wasn't compared.", exe.name, cli.name)),
+        [exe, ..] if loose => row(Dot::Ok, format!("{} matches release {running}. No uninstaller beside it, so only the exe was compared.", exe.name)),
         [exe, _] => row(Dot::Ok, format!("Both files match release {running} ({} and the uninstaller).", exe.name)),
+        [exe, _, cli] => row(Dot::Ok, format!("All three files match release {running} ({}, {} and the uninstaller).", exe.name, cli.name)),
         _ => row(Dot::Ok, format!("Every file matches release {running}.")),
     }
 }

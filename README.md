@@ -13,13 +13,87 @@ time the app starts.
 
 It is written in Rust with a native Slint interface, with no browser engine inside.
 
+## From a script or an AI agent
+
+`VibeRename-cli.exe`, installed beside `VibeRename.exe` (by default in
+`%LOCALAPPDATA%\Programs\VibeRename`), is VibeRename's command line: a console
+program that prints one JSON document and never opens a window, so a script or an agent can run
+it and read the answer (`$x = & VibeRename-cli.exe version` in PowerShell captures it). Renaming
+takes two steps: `plan` works out the new names and saves them, `apply` carries out exactly that
+plan, once, and only if every file is still the one the plan saw.
+
+| Command | What it does |
+| --- | --- |
+| `plan <folder or files...> --steps <json or @file>` (or `--preset <name>`) | Works out the new names with the app's steps and preview, saves the plan. Changes nothing. Options: `--subfolders`, `--what files\|folders\|both`, `--filter`, `--sort`, `--descending`, `--hidden` |
+| `apply <plan id>` | Renames as planned, through the undo journal |
+| `undo <id>` | Undoes that batch, as the window's Undo does (the id is always given: `history` lists them) |
+| `history` | The batches that can still be undone |
+| `presets` | The presets saved in the window, with their steps |
+| `help [steps]` | Every command, option and step kind, with examples |
+| `version` | The app and contract version |
+
+Every command takes `--out <file>` to write the same document to a file too: in a folder that
+exists, never inside VibeRename's own folders, and never over an existing file unless
+`--overwrite` is given. Exit code 0: done; 1: not done (the document says
+what happened); 2: the command line was wrong.
+
+```
+> VibeRename-cli.exe plan "C:\Photos\Trip" --steps "[{\"kind\":\"replace\",\"find\":\"IMG_\",\"with\":\"Trip-\"}]" --filter "*.jpg"
+{
+  "app": "viberename",
+  "version": "0.1.0-preview",
+  "contract": 1,
+  "command": "plan",
+  "ok": true,
+  "result": {
+    "plan": {
+      "id": "001795448007993-36436",
+      "file": "C:\\Users\\you\\AppData\\Local\\com.tedkj.viberename\\plans\\001795448007993-36436.json",
+      "folder": "C:\\Photos\\Trip",
+      "counts": {
+        "rename": 2,
+        "unchanged": 0,
+        "conflict": 0,
+        "invalid": 0
+      },
+      "ready": true,
+      "items": [
+        {
+          "from": "C:\\Photos\\Trip\\IMG_0001.jpg",
+          "to": "C:\\Photos\\Trip\\Trip-0001.jpg",
+          "status": "rename",
+          "note": null
+        },
+        {
+          "from": "C:\\Photos\\Trip\\IMG_0002.jpg",
+          "to": "C:\\Photos\\Trip\\Trip-0002.jpg",
+          "status": "rename",
+          "note": null
+        }
+      ],
+      "unreadable": []
+    }
+  }
+}
+> VibeRename-cli.exe apply 001795448007993-36436
+```
+
+The output above is from a real run, with the folder's path shortened to `C:\Photos\Trip` and the
+user folder to `C:\Users\you`.
+
+The command line never opens a window or a dialog, never asks for admin rights, never goes online
+and never changes the window's settings. A batch renamed from the command line can be undone in
+the window's History, and the other way round.
+
 ## What it touches on your PC
 
 - **Admin rights:** not needed.
 - **Keeps:** settings in `%APPDATA%\com.tedkj.viberename` and an undo journal of the last 20
-  renames in `%LOCALAPPDATA%\com.tedkj.viberename`.
-- The installer adds a Start menu entry and an entry in Explorer's Send to menu, so selected files
-  (or a folder) open straight in VibeRename. Uninstalling removes both.
+  renames in `%LOCALAPPDATA%\com.tedkj.viberename` (with the command line's plans, for 30 days).
+- The installer puts `VibeRename.exe` and `VibeRename-cli.exe` (the command line) in
+  `%LOCALAPPDATA%\Programs\VibeRename` by default, and adds a Start menu entry and an entry in Explorer's
+  Send to menu, so selected files (or a folder) open straight in VibeRename. Uninstalling removes
+  all of it.
 
 ## What it connects to
 
@@ -47,7 +121,8 @@ cargo build --release --locked
 ```
 
 The app is then at `target\release\viberename.exe` (`viberename.exe <folder or files>` opens with
-them). `vendor/` holds Slint's `i-slint-core` with one small repaint fix; `vendor/README.md` says
+them), its command line at `target\release\viberename-cli.exe`.
+`vendor/` holds Slint's `i-slint-core` with one small repaint fix; `vendor/README.md` says
 what changed and why.
 
 ### Building the installer

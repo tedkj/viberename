@@ -428,6 +428,12 @@ impl Journal {
         r
     }
 
+    /// Does the journal hold batch `id`, in any state (its file, readable or not)? A batch that
+    /// renamed nothing is removed (`rename`), so false means it never renamed anything.
+    pub fn holds(&self, id: &str) -> bool {
+        self.json(id).exists()
+    }
+
     /// The batch `id`, when it reads and is one the app could have written (`sound`): anything
     /// else is damaged, counted as such and never run.
     pub fn load(&self, id: &str) -> Option<Batch> {
@@ -872,6 +878,10 @@ pub struct Report {
     /// Give up found more out of reach than the question said (RVC5-4): nothing was done, and
     /// this is the batch to ask about again, with the new number.
     pub ask_again: Option<Box<Batch>>,
+    /// Rename: the items moved as the report says, but the journal could not be finished (why,
+    /// in words): the batch stays unfinished on disk, so the next start finishes or rolls it back.
+    /// The window shows it as the error it always was; the command line reports what moved.
+    pub unfinished: Option<String>,
 }
 
 impl Report {
@@ -979,21 +989,27 @@ pub struct Rename {
 }
 
 /// What the preview saw of an item: its size and modified time (a file's; a folder's change
-/// with what is inside it, so only that it is still a folder counts).
+/// with what is inside it, so only that it is still a folder counts), and its file id when one
+/// was taken (`fsx::ids`: the command line's saved plans take it, src/cli.rs; the window's
+/// preview lists no ids and passes None).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub size: u64,
     pub modified: u64,
+    pub id: Option<u128>,
 }
 
 /// Is each item still what the preview showed? The preview is a plan, not a fact (C31): right
 /// before the batch runs, every folder is read again, and an item that is gone, renamed, or a
 /// file whose size or time changed since gets its reason (it is left out of the batch: a Date
-/// or Template step may name it from facts that no longer hold). A folder that cannot be read
-/// now is not taken on trust either. None: as previewed.
+/// or Template step may name it from facts that no longer hold). An item seen with a file id
+/// must still be that very file under its name (another file put in its place since is not it);
+/// its folder's ids are read only then. A folder that cannot be read now, or whose ids cannot,
+/// is not taken on trust either. None: as previewed.
 pub fn changed_since(renames: &[Rename], seen: &[Seen]) -> Vec<Option<String>> {
     type Here = (HashMap<String, fsx::Found>, HashSet<String>);
     let mut listed: HashMap<String, Option<Here>> = HashMap::new();
+    let mut ids: HashMap<String, Option<HashMap<String, u128>>> = HashMap::new();
     renames
         .iter()
         .zip(seen)
@@ -1010,7 +1026,14 @@ pub fn changed_since(renames: &[Rename], seen: &[Seen]) -> Vec<Option<String>> {
                 None => Some("it is no longer there".into()),
                 Some(f) if f.is_dir() != r.is_dir => Some("changed since the preview".into()),
                 Some(f) if !r.is_dir && (f.size, f.modified) != (s.size, s.modified) => Some("changed since the preview".into()),
-                Some(_) => None,
+                Some(_) => {
+                    let id = s.id?;
+                    match ids.entry(plan::key(&r.dir)).or_insert_with(|| fsx::ids(&r.dir).map(|v| v.into_iter().collect())) {
+                        None => Some("its folder could not be checked just now".into()),
+                        Some(m) if m.get(&r.from) != Some(&id) => Some("another file has this name now".into()),
+                        Some(_) => None,
+                    }
+                }
             }
         })
         .collect()
@@ -1019,6 +1042,18 @@ pub fn changed_since(renames: &[Rename], seen: &[Seen]) -> Vec<Option<String>> {
 /// Rename a batch: journal it, run it, finish the journal. Nothing is renamed if the journal
 /// cannot be written.
 pub fn rename(j: &Journal, folder: &str, renames: &[Rename], mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+    rename_as(j, &new_id(), folder, renames, mover, progress)
+}
+
+/// A new batch id, for a caller that records it before the batch runs (`rename_as`).
+pub fn new_batch_id() -> String {
+    new_id()
+}
+
+/// `rename` under an id the caller chose first (`new_batch_id`): the command line writes it into
+/// its plan's applied mark before the first rename, so a later look at the journal tells whether
+/// that run ever started (src/cli.rs `claim`).
+pub fn rename_as(j: &Journal, id: &str, folder: &str, renames: &[Rename], mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
     let mut items: Vec<Item> = renames.iter().filter(|r| r.from != r.to).map(|r| Item { dir: r.dir.clone(), from: r.from.clone(), to: r.to.clone(), is_dir: r.is_dir, temp: None, id: None, given_up: false }).collect();
     if items.is_empty() {
         return Ok(Report::default());
@@ -1027,11 +1062,20 @@ pub fn rename(j: &Journal, folder: &str, renames: &[Rename], mover: &mut dyn Mov
     let at: Vec<String> = items.iter().map(|i| i.from.clone()).collect();
     let n = items.len();
     let roots = roots_of(&items);
-    let mut b = Batch { id: new_id(), time: unix_now(), folder: folder.to_string(), state: State::Running, items, at, failed: HashMap::new(), done: vec![false; n], boot: 0, roots, partly: false, given_up: false, waiting: None };
+    let mut b = Batch { id: id.to_string(), time: unix_now(), folder: folder.to_string(), state: State::Running, items, at, failed: HashMap::new(), done: vec![false; n], boot: 0, roots, partly: false, given_up: false, waiting: None };
     let mut cur = b.at.clone();
     let want: Vec<(usize, String)> = b.items.iter().enumerate().map(|(i, it)| (i, it.to.clone())).collect();
-    let failed = run_moves(j, &mut b, &mut cur, &want, true, mover, progress).map_err(|e| format!("Nothing was renamed: {e}"))?;
-    let r = report(&b, &cur, &want, &failed);
+    // Nothing was renamed when the run could not start (its journal not written, or its log not
+    // opened after the batch was saved): the batch goes too, so it never looks like a rename that
+    // ran (CLI round 5: a plan's applied mark asks the journal whether its batch exists).
+    let failed = match run_moves(j, &mut b, &mut cur, &want, true, mover, progress) {
+        Ok(f) => f,
+        Err(e) => {
+            j.remove(&b.id);
+            return Err(format!("Nothing was renamed: {e}"));
+        }
+    };
+    let mut r = report(&b, &cur, &want, &failed);
     b.state = State::Done;
     b.done = b.items.iter().zip(&cur).map(|(it, c)| *c == it.to).collect();
     b.at = cur;
@@ -1040,7 +1084,10 @@ pub fn rename(j: &Journal, folder: &str, renames: &[Rename], mover: &mut dyn Mov
     if r.moved.is_empty() {
         j.remove(&b.id); // nothing to undo
     } else {
-        j.save(&b).map_err(|e| format!("Renamed, but the journal could not be finished ({e}); Undo may not know this batch"))?;
+        if let Err(e) = j.save(&b) {
+            r.unfinished = Some(format!("Renamed, but the journal could not be finished ({e}); Undo may not know this batch"));
+            return Ok(r);
+        }
         j.drop_log(&b.id);
         j.prune();
     }

@@ -15,7 +15,11 @@ fn main() {
 /// Delay-loaded (the install check's network, signature and certificate DLLs).
 const DELAYED: [&str; 3] = ["winhttp.dll", "wintrust.dll", "crypt32.dll"];
 
-/// The exe's icon, version information and manifest.
+/// Each exe's resources: (cargo bin, file description, name as installed without `.exe`). The
+/// command line (src/cli_main.rs) gets the same icon, manifest and company lines as the window.
+const EXES: [(&str, &str, &str); 2] = [("viberename", "VibeRename", "VibeRename"), ("viberename-cli", "VibeRename command line", "VibeRename-cli")];
+
+/// The exes' icon, version information and manifest.
 fn windows_resources() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -26,8 +30,10 @@ fn windows_resources() {
     n.resize(4, 0);
     let numeric = format!("{},{},{},{}", n[0], n[1], n[2], n[3]);
     let path = |f: &str| dir.join(f).display().to_string().replace('\\', "\\\\");
-    let rc = format!(
-        r#"#pragma code_page(65001)
+    let mut rcs = Vec::new();
+    for (bin, description, name) in EXES {
+        let rc = format!(
+            r#"#pragma code_page(65001)
 #include <winver.h>
 1 ICON "{icon}"
 1 24 "{manifest}"
@@ -42,11 +48,11 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Ted K. Johansen"
-      VALUE "FileDescription", "VibeRename"
+      VALUE "FileDescription", "{description}"
       VALUE "FileVersion", "{version}"
-      VALUE "InternalName", "VibeRename"
+      VALUE "InternalName", "{name}"
       VALUE "LegalCopyright", "Ted K. Johansen"
-      VALUE "OriginalFilename", "VibeRename.exe"
+      VALUE "OriginalFilename", "{name}.exe"
       VALUE "ProductName", "VibeRename"
       VALUE "ProductVersion", "{version}"
     END
@@ -57,26 +63,32 @@ BEGIN
   END
 END
 "#,
-        icon = path("app.ico"),
-        manifest = path("app.manifest"),
-    );
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("app.rc");
-    std::fs::write(&out, rc).unwrap();
+            icon = path("app.ico"),
+            manifest = path("app.manifest"),
+        );
+        // One file per exe, named for it: embed_resource names the compiled resource after it.
+        let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(format!("{bin}.rc"));
+        std::fs::write(&out, rc).unwrap();
+        rcs.push((bin, out));
+    }
     println!("cargo:rerun-if-changed=assets");
-    // DLL hardening (VibeLink LINK-1): the loader takes the exe's static imports from System32
+    // DLL hardening (VibeLink LINK-1): the loader takes the exes' static imports from System32
     // only, never from the exe's own folder (a USB stick's, or the per-user install folder).
     // LOAD_LIBRARY_SEARCH_SYSTEM32; tests/pe.rs checks the load config carries it.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
         // The DLLs only About's install check uses load when it first runs, not at every start:
         // after `main`'s SetDefaultDllDirectories, so from System32 only (tests/pe.rs checks
-        // they are delay-loaded). The exe only; its unit-test build calls none of them, so the
-        // linker's "nothing to delay-load" (LNK4199) is not a warning there.
+        // they are delay-loaded). The exes only; their unit-test builds, and the command line,
+        // which calls none of them, get the linker's "nothing to delay-load" (LNK4199), not a
+        // warning there.
         for dll in DELAYED {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
         println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
     }
-    embed_resource::compile_for(&out, ["viberename"], embed_resource::NONE).manifest_required().unwrap();
+    for (bin, rc) in rcs {
+        embed_resource::compile_for(&rc, [bin], embed_resource::NONE).manifest_required().unwrap();
+    }
 }

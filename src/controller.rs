@@ -431,6 +431,36 @@ fn nouns(files: usize, folders: usize) -> String {
     }
 }
 
+/// What the window makes of a rename's outcome: the items left out as changed since the preview
+/// join the failures; a journal that could not be finished after the renames
+/// (`Report::unfinished`) is the error it has always been, the same words, so the toast offers no
+/// Undo, and the batch stays unfinished on disk for the next start.
+fn renamed(r: Result<Report, String>, stale: Vec<(String, String)>) -> Result<Report, String> {
+    let mut report = r?;
+    if let Some(e) = report.unfinished.take() {
+        return Err(e);
+    }
+    report.failed.extend(stale);
+    Ok(report)
+}
+
+/// The place a source names (the status bar's right side, and History's place for a batch): the
+/// folder, or the items and where they came from. The command line's plans use it too, so a batch
+/// renamed from there reads the same in History (src/cli.rs).
+pub fn source_label(source: Option<&Source>, l: &Listing) -> String {
+    match source {
+        Some(Source::Folder { path, .. }) => fsx::normalize(path).display().to_string(),
+        Some(Source::Items(_)) => {
+            let n = l.source_count();
+            match l.folders.as_slice() {
+                [one] => format!("{} in {}", plural(n, "dropped item", "dropped items"), one.path.display()),
+                _ => format!("{} from {} folders", plural(n, "dropped item", "dropped items"), l.folders.len()),
+            }
+        }
+        None => String::new(),
+    }
+}
+
 fn when(unix: u64) -> String {
     let ft = unix * 10_000_000 + 116_444_736_000_000_000;
     match fsx::local_stamp(ft) {
@@ -1533,18 +1563,7 @@ impl App {
 
     fn source_label(&self) -> String {
         let st = self.st.borrow();
-        match &st.source {
-            Some(Source::Folder { path, .. }) => fsx::normalize(path).display().to_string(),
-            Some(Source::Items(_)) => {
-                let l = &st.listing;
-                let n = l.source_count();
-                match l.folders.as_slice() {
-                    [one] => format!("{} in {}", plural(n, "dropped item", "dropped items"), one.path.display()),
-                    _ => format!("{} from {} folders", plural(n, "dropped item", "dropped items"), l.folders.len()),
-                }
-            }
-            None => String::new(),
-        }
+        source_label(st.source.as_ref(), &st.listing)
     }
 
     fn rename(self: &Rc<Self>) {
@@ -1562,7 +1581,7 @@ impl App {
             .filter(|r| r.status.renames())
             .map(|r| {
                 let e = &l.entries[r.entry as usize];
-                (apply::Rename { dir: l.folders[e.folder as usize].path.clone(), from: e.name.clone(), to: r.new.clone(), is_dir: e.is_dir }, apply::Seen { size: e.size, modified: e.modified })
+                (apply::Rename { dir: l.folders[e.folder as usize].path.clone(), from: e.name.clone(), to: r.new.clone(), is_dir: e.is_dir }, apply::Seen { size: e.size, modified: e.modified, id: None })
             })
             .unzip();
         let folders = renames.iter().filter(|r| r.is_dir).count();
@@ -1580,9 +1599,7 @@ impl App {
                     None => go.push(r),
                 }
             }
-            let mut report = apply::rename(&j, &label, &go, &mut apply::Disk, progress)?;
-            report.failed.extend(stale);
-            Ok(report)
+            renamed(apply::rename(&j, &label, &go, &mut apply::Disk, progress), stale)
         });
     }
 
