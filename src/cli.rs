@@ -378,7 +378,7 @@ const PRESETS: core::Cmd = core::Cmd {
 
 const START: core::Cmd = core::Cmd {
     purpose: "Starts apply in the background and answers at once with the run's id: for a plan too big to finish within a caller's timeout. One background apply at a time (a second is busy, error.state cap, error.items the live run's id); status, stop and runs follow the run.",
-    result: "summary, then run { id, file, pid, pid_started, plan }. The run file (in VibeRename's runs folder, or at start's --out; status reads it) says state waiting, running (progress { done, total }, batch: the batch id once renaming begins), then done (applied: the report apply prints), stopped, failed or interrupted. While it runs it holds counts only; names are in the final report alone. The plan is checked as apply checks it before anything is started, and again by the background copy.",
+    result: "summary, then run { id, file, pid, pid_started, plan }. The run file (in VibeRename's runs folder, or at start's --out; status reads it) says state waiting, running (progress { done, total }, batch: the batch id once renaming begins), then done (applied: the report apply prints), stopped, failed or interrupted. While it runs it holds counts only; names are in the final report alone. While a run is going its file is replaced whole now and then: a reader that finds it missing for an instant should try once more. The plan is checked as apply checks it before anything is started, and again by the background copy. A link at VibeRename's own runs folder refuses background runs (error.state link).",
     ..core::START
 };
 
@@ -3111,18 +3111,19 @@ fn stop_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
 }
 
 /// `runs`: the run files in the runs folder, newest first, each rebuilt (`rebuild_run`); a going
-/// run whose copy is gone is settled as it is listed (`settle_dead`).
+/// run whose copy is gone is settled as it is listed (`settle_dead`). A runs folder that cannot be
+/// held as itself (a link) is refused, never listed as empty; one that is not there is no runs.
 fn runs_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> {
     let limit = limit(p, RUNS_LIMIT);
     let cfg = runs_config(env);
     let host = RunHost { env, call };
-    let listing = runs::list(&cfg, &host, limit, |id, file, run, held| {
+    let listing = runs::list_checked(&cfg, &host, limit, |id, file, run, held| {
         let rewritten = run.stale(held) && run.pid.is_some() && matches!(settle_dead(&cfg, &host, id), Some(runs::Settle::Rewritten(_)));
         let run = if rewritten { runs::read_run(&cfg, &host, file).ok()? } else { run };
         let stale = run.stale(runs::held(&cfg, id));
         let r = rebuild_run(&run.doc, &cfg).filter(|r| r.id == id)?;
         Some(o! { "id": id, "file": path_j(file), "state": r.state, "stale": stale, "quiet_ms": run.quiet_ms(), "plan": r.plan.as_str(), "batch": r.batch.clone(), "progress": o! { "done": r.done, "total": r.total }, "summary": run_summary(&r) })
-    });
+    })?;
     Ok(Doc::ok(o! { "runs": J::Arr(listing.rows), "runs_total": listing.total, "skipped": listing.skipped, "more": listing.more }))
 }
 
