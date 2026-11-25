@@ -25,6 +25,20 @@ use std::path::{Path, PathBuf};
 /// What renames on disk (a fake one in tests, to inject failures anywhere).
 pub trait Mover {
     fn rename(&mut self, from: &Path, to: &Path) -> Result<(), RenameError>;
+    /// The rename of batch item `item` (its index in the batch's items), the one call the executor
+    /// makes: the command line's mover proves by it that the file at `from` is that very item
+    /// (src/cli.rs `HandleMover`); every other mover renames by path (`rename`), as the window's
+    /// `Disk` always did.
+    fn rename_item(&mut self, _item: usize, from: &Path, to: &Path) -> Result<(), RenameError> {
+        self.rename(from, to)
+    }
+    /// Called once per run, after the run's batch is saved and its log is open, right before its
+    /// first rename: an Err ends the run there with nothing renamed (the command line's second
+    /// look for another batch over the same items, which only a batch on disk makes reliable).
+    /// The window's `Disk` has nothing to say.
+    fn begin(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct Disk;
@@ -157,7 +171,7 @@ impl GroupRun<'_> {
         if !self.sink.ok() {
             return Err(RenameError { code: fsx::NO_JOURNAL });
         }
-        self.mover.rename(&self.dir.join(from), &self.dir.join(to))?;
+        self.mover.rename_item(b, &self.dir.join(from), &self.dir.join(to))?;
         self.cur[b] = to.to_string();
         self.sink.moved(b, to);
         Ok(())
@@ -1394,6 +1408,7 @@ fn run_moves(
     let journal = |e: std::io::Error| format!("the journal could not be written ({e})");
     j.save(b).map_err(journal)?;
     let mut log = j.open_log(b).map_err(journal)?;
+    mover.begin()?;
     let failed = execute(&p, &ids, cur, mover, &mut log, progress);
     let _ = log.file.flush();
     Ok(failed)
@@ -1512,13 +1527,25 @@ pub fn new_batch_id() -> String {
 /// its plan's applied mark before the first rename, so a later look at the journal tells whether
 /// that run ever started (src/cli.rs `claim`).
 pub fn rename_as(j: &Journal, id: &str, folder: &str, renames: &[Rename], mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    rename_typed(j, id, folder, renames, &|_| None, mover, progress)
+    rename_typed(j, id, folder, renames, None, &|_| None, mover, progress)
 }
 
 /// `rename_as` with `typed`: for a folder the renames name, the spelling the person typed when it
-/// differs (the command line hands the engine the folders it walked: `Batch::spellings`).
-pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], typed: &dyn Fn(&Path) -> Option<PathBuf>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    let mut items: Vec<Item> = renames.iter().filter(|r| r.from != r.to).map(|r| Item { dir: r.dir.clone(), from: r.from.clone(), to: r.to.clone(), is_dir: r.is_dir, temp: None, id: None, given_up: false }).collect();
+/// differs (the command line hands the engine the folders it walked: `Batch::spellings`); and
+/// `ids`: each rename's file id as the caller proved it (the command line's plan ids, one per
+/// rename, the very ids its mover proves before each rename), recorded as they are and never read
+/// by path; None (the window): read from one listing per folder (`fill_ids`), as always.
+#[allow(clippy::too_many_arguments)]
+pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], ids: Option<&[Option<u128>]>, typed: &dyn Fn(&Path) -> Option<PathBuf>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+    if ids.is_some_and(|v| v.len() != renames.len()) {
+        return Err("Nothing was renamed: the file ids do not match the renames".into());
+    }
+    let mut items: Vec<Item> = renames
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.from != r.to)
+        .map(|(k, r)| Item { dir: r.dir.clone(), from: r.from.clone(), to: r.to.clone(), is_dir: r.is_dir, temp: None, id: ids.and_then(|v| v[k]), given_up: false })
+        .collect();
     if items.is_empty() {
         return Ok(Report::default());
     }
@@ -1533,7 +1560,9 @@ pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], typ
         ClaimError::Blocked(p) => format!("Nothing was renamed: {} is in the way of the journal", p.display()),
         ClaimError::Linked(p) => format!("Nothing was renamed: {} is a link in the way of the journal", p.display()),
     })?;
-    fill_ids(&mut items);
+    if ids.is_none() {
+        fill_ids(&mut items);
+    }
     let at: Vec<String> = items.iter().map(|i| i.from.clone()).collect();
     let n = items.len();
     let roots = roots_of(&items);
@@ -1866,6 +1895,15 @@ fn away_refusal(dir: &Path) -> String {
 
 /// Rename batch `id` back, newest first. Items no longer named as we left them are skipped.
 pub fn undo(j: &Journal, id: &str, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+    undo_with(j, id, false, mover, progress)
+}
+
+/// `undo`, and with `keep` (the command line's): the batch is settled `Undone` only when every item
+/// it had left to undo went back; an item skipped (renamed or gone since, by a look by path) or
+/// failed stays the batch's to undo, the batch stays Done (and as it was when nothing moved), so no
+/// rename is ever left with nothing to take it back. The window's `undo` closes the batch once
+/// every item was looked at, as always.
+pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
     // Claimed before the journal is read (CLI v2): another process undoing or recovering this
     // batch now is busy, never a second writer of it.
     let _claim = take(j, id, "Another VibeRename is undoing or recovering this rename right now", "This batch is no longer in the history", "Nothing was undone")?;
@@ -1972,7 +2010,7 @@ pub fn undo(j: &Journal, id: &str, mover: &mut dyn Mover, progress: &mut dyn FnM
     if want.is_empty() {
         let mut r = Report { batch: Some(b.id.clone()), skipped, still, ..Report::default() };
         r.ok = 0;
-        if still == 0 {
+        if still == 0 && !keep {
             b.state = State::Undone;
             b.partly = false; // undone: nothing is still to undo
             let _ = j.save(&b);
@@ -1984,8 +2022,12 @@ pub fn undo(j: &Journal, id: &str, mover: &mut dyn Mover, progress: &mut dyn FnM
     let mut r = report(&b, &cur, &want, &failed);
     r.skipped = skipped;
     r.still = still;
-    b.state = if still == 0 { State::Undone } else { State::Done };
-    b.partly = still > 0 && (b.partly || r.ok > 0);
+    // Under `keep`: nothing moved, the batch stays as it was; something skipped or failed, it stays
+    // Done (partly undone), those items still to undo.
+    let kept = keep && r.moved.is_empty();
+    let open = keep && (!r.skipped.is_empty() || !r.failed.is_empty());
+    b.state = if still == 0 && !kept && !open { State::Undone } else { State::Done };
+    b.partly = if kept { b.partly } else if open { b.partly || r.ok > 0 } else { still > 0 && (b.partly || r.ok > 0) };
     b.at = cur;
     j.save(&b).map_err(|e| format!("Undone, but the journal could not be finished ({e})"))?;
     j.drop_log(&b.id);

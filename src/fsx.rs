@@ -433,6 +433,12 @@ pub fn real_name(path: &Path) -> Option<String> {
 
 /// Not a Windows error: the journal's log could not be written, so no rename may follow.
 pub const NO_JOURNAL: u32 = 0xE000_0001;
+/// Not a Windows error: the command line's mover found something else at the item's name (another
+/// file id, size or time, or a link) and left it alone (src/cli.rs `HandleMover`; never the window's).
+pub const NOT_THE_ITEM: u32 = 0xE000_0002;
+/// Not a Windows error: the command line's mover could not reach the item's folder as itself from
+/// the folders it holds (a link in its place, or no folder there), and left the item alone.
+pub const FOLDER_CHANGED: u32 = 0xE000_0003;
 
 /// Why a rename failed, in words for the result list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,6 +462,8 @@ impl RenameError {
             123 => "Windows refused the new name".into(),
             206 => "the name or path is too long".into(),
             NO_JOURNAL => "the journal could not be written, so the rename stopped".into(),
+            NOT_THE_ITEM => "it is not the item this rename was planned for now (another file or a link has its name), so it was left as it is".into(),
+            FOLDER_CHANGED => "its folder is not the folder this rename was made in now (a link or something else is in its place), so it was left as it is".into(),
             c => {
                 let e = std::io::Error::from_raw_os_error(c as i32).to_string();
                 // "Some message. (os error 1234)": keep the words, lower-case start, no dot.

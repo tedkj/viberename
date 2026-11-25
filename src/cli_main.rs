@@ -40,7 +40,7 @@ fn main() {
         let mut env = viberename::cli::Env {
             config: paths.config,
             local_data: paths.local_data,
-            mover: &mut viberename::apply::Disk,
+            hook: &mut viberename::cli::NoHook,
             places: &places,
             probe: &viberename::cli_guard::probe,
             // `start apply`: this exe started again, detached (src/cli_runs.rs).
