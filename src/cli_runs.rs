@@ -102,6 +102,13 @@
 //!   answers it; a `Refusal::value` names the thing refused); keep the `Taken` value until after
 //!   its last save and `finish`; save the run file (`save`) at least every 5 seconds; call
 //!   `finish` with the state it ended in.
+//! - A save that fails: a replace refused for a moment is tried again for about half a second
+//!   (`REPLACE_BUDGET_MS`); a periodic `save` that still fails answers its error and the run goes
+//!   on: the next save writes the whole document again, so only that moment is lost (treat it as
+//!   non-fatal). The files written once (`<id>.state` by `finish`, `settle` and `panic_mark`;
+//!   `<id>.refused`) are tried three times. A `settle` whose run file cannot be written answers
+//!   `io` and leaves the run as it was (try again); the run's last save before `finish` is the
+//!   app's to make (a failed one leaves the state in `<id>.state`).
 //! - A FOREGROUND run that counts against the cap (one test at a time beside the background
 //!   ones) takes `foreground_slot` for its time; the app's own files in the runs folder go through
 //!   `runs_folder` (the folder held as above), never a path, under names of their own (the
@@ -936,6 +943,21 @@ impl Folder {
         self.save_in(name, body, true)
     }
 
+    /// `put` for a file written ONCE that no later save catches up (`<id>.state` as a run ends,
+    /// is settled or panics; `<id>.refused`): the whole save tried up to three times, 50 and 100
+    /// ms apart, on top of the replace's own half second.
+    fn put_once(&self, name: &str, body: &[u8]) -> std::io::Result<()> {
+        let mut r = self.put(name, body);
+        for pause in [50, 100] {
+            if r.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(pause));
+            r = self.put(name, body);
+        }
+        r
+    }
+
     /// A regular file of the machinery's deleted by handle (a link, a folder: left alone).
     fn delete(&self, name: &str) {
         if let Some(h) = self.held().filter(|_| plain_name(name).is_ok()) {
@@ -1495,7 +1517,7 @@ fn refuse_in(f: &Folder, id: &str, r: &Refusal) {
             text.push_str(&v);
         }
     }
-    let _ = f.put(&format!("{id}.refused"), text.as_bytes());
+    let _ = f.put_once(&format!("{id}.refused"), text.as_bytes());
 }
 
 /// A refused value as `<id>.refused` carries it, and as it is read back (the file may be anyone's
@@ -1748,7 +1770,7 @@ pub fn finish(cfg: &Config, id: &str, state: RunState) {
         return;
     }
     let f = Folder::look(&cfg.dir);
-    let _ = f.put(&format!("{id}.state"), state.word().as_bytes());
+    let _ = f.put_once(&format!("{id}.state"), state.word().as_bytes());
     for w in waiting(&f, id) {
         if pending_in(&f, id, &w) {
             answer_in(&f, id, &w, if w == "stop" { state.word() } else { "ended" });
@@ -1932,7 +1954,7 @@ pub fn settle<H: Host>(cfg: &Config, host: &H, id: &str, rewrite: &dyn Fn(&RunFi
         None => write_whole(&file, &bytes),
     };
     written.map_err(|e| host.refuse(Refusal::new("io", "The run file could not be written.").path(&file).detail(e.to_string())))?;
-    let _ = pins.put(&format!("{id}.state"), state.word().as_bytes());
+    let _ = pins.put_once(&format!("{id}.state"), state.word().as_bytes());
     drop(lock);
     Ok(Settle::Rewritten(state))
 }
@@ -2143,7 +2165,7 @@ pub fn panic_mark(doc: &[u8]) {
     FROZEN.store(true, Ordering::SeqCst);
     if let Some(l) = live_run() {
         let _ = save_live(&l, doc);
-        let _ = Folder::look(&l.dir).put(&format!("{}.state", l.id), b"failed");
+        let _ = Folder::look(&l.dir).put_once(&format!("{}.state", l.id), b"failed");
     }
     drop(g);
 }
@@ -2201,6 +2223,10 @@ fn rename_open(f: &std::fs::File, root: Option<&cli_guard::Held>, name: &[u16], 
 /// attributes, and any other name it has, are left as they are). For the machinery's own files.
 const RENAME_IGNORE_READONLY: u32 = 0x40;
 
+/// How long, in pauses, a replace refused for a moment (access denied, a sharing violation on a
+/// plain file) is tried again before the save is an error.
+const REPLACE_BUDGET_MS: u64 = 500;
+
 /// `rename_open` with `extra` flags for the POSIX attempt.
 fn rename_open_with(f: &std::fs::File, root: Option<&cli_guard::Held>, name: &[u16], replace: bool, extra: u32) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
@@ -2233,8 +2259,10 @@ fn rename_open_with(f: &std::fs::File, root: Option<&cli_guard::Held>, name: &[u
     }
     // A replace can be refused for a moment while something else has the old file open without
     // delete sharing (a scanner looking at a file just written; shown under load: access denied
-    // once in thousands of saves): tried again, briefly, before it is an error. Not when the name
-    // holds a folder or a link (looked at as itself, never followed): that is refused at once.
+    // once in thousands of saves; longer on a machine under heavy load): tried again with growing
+    // pauses (2, 4, 8 ... 100 ms) for about half a second in all (`REPLACE_BUDGET_MS`) before it
+    // is an error. Not when the name holds a folder or a link (looked at as itself, never
+    // followed): that is refused at once.
     let in_the_way = || match held {
         Some(h) => cli_guard::stat_at(h, OsStr::new(&String::from_utf16_lossy(name))).is_ok_and(|e| e.attributes & ATTR_DIRECTORY != 0 || e.is_link()),
         None => {
@@ -2248,13 +2276,14 @@ fn rename_open_with(f: &std::fs::File, root: Option<&cli_guard::Held>, name: &[u
             std::fs::symlink_metadata(PathBuf::from(OsString::from_wide(&v))).is_ok_and(|m| m.is_dir() || m.file_type().is_symlink() || m.file_attributes() & ATTR_REPARSE != 0)
         }
     };
-    let mut tries = 0;
+    let (mut pause, mut slept) = (2u64, 0u64);
     loop {
         let r = attempt(FileRenameInformationEx, FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS | extra).or_else(|e| if e.raw_os_error() == Some(NOT_SAME_DEVICE) { Err(e) } else { attempt(FileRenameInformation, 1) });
         match r {
-            Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) && tries < 20 && !in_the_way() => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(5));
+            Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) && slept < REPLACE_BUDGET_MS && !in_the_way() => {
+                std::thread::sleep(Duration::from_millis(pause));
+                slept += pause;
+                pause = (pause * 2).min(100);
             }
             r => return r,
         }
