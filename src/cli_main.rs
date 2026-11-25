@@ -22,7 +22,9 @@ fn main() {
         SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
     #[allow(unused_mut)]
-    let mut paths = viberename::host::paths();
+    // Named without Windows checking the folders (that check would open a profile kept on a
+    // server); src/cli.rs judges their text before anything opens them.
+    let mut paths = viberename::host::paths_unverified();
     // Live checks keep the app's settings, journal and plans in a folder of their own, as the
     // window's exe does (dev-hooks builds only).
     #[cfg(feature = "dev-hooks")]

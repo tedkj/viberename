@@ -13,11 +13,24 @@ pub struct Paths {
 pub const APP_ID: &str = "com.tedkj.viberename";
 
 pub fn paths() -> Paths {
+    paths_by(&known_folder)
+}
+
+/// `paths` for the command line: the known folders fetched without Windows checking that they are
+/// there (`cli_guard::known_folder_unverified`). That check opens the folder, so AppData redirected
+/// to a share would be contacted with the person's sign-in before anything judged its text; the
+/// companion judges the text instead (`cli::on_this_pc`).
+pub fn paths_unverified() -> Paths {
+    paths_by(&crate::cli_guard::known_folder_unverified)
+}
+
+/// The app's folders under the known folders `fetch` names (the environment's when it names none).
+pub fn paths_by(fetch: &dyn Fn(&windows_sys::core::GUID) -> Option<PathBuf>) -> Paths {
     use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_default();
     Paths {
-        config: known_folder(&FOLDERID_RoamingAppData).unwrap_or_else(|| env("APPDATA")).join(APP_ID),
-        local_data: known_folder(&FOLDERID_LocalAppData).unwrap_or_else(|| env("LOCALAPPDATA")).join(APP_ID),
+        config: fetch(&FOLDERID_RoamingAppData).unwrap_or_else(|| env("APPDATA")).join(APP_ID),
+        local_data: fetch(&FOLDERID_LocalAppData).unwrap_or_else(|| env("LOCALAPPDATA")).join(APP_ID),
     }
 }
 

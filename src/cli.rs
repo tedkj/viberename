@@ -247,6 +247,8 @@ pub const STATES: &[&str] = &[
     "pending",
     "bad_body",
     "relative_place",
+    // VibeRename's own folders are not on this PC (a profile kept on a server)
+    PROFILE_OFF_PC,
 ];
 
 /// The most `--exclude`s one plan takes, and the ceiling of every item list's `--limit` (the
@@ -277,6 +279,7 @@ pub static APP: core::App = core::App {
         "Names and paths are given exactly as they are. A name that is not valid Unicode is given lossily with \"lossy\": true, and is never renamed.",
         "Times are local, with their offset (RFC 3339). Sizes are in bytes.",
         "This exe never opens a window, never asks for administrator rights, never goes online, and never changes the window's settings (prefs.json is only read, for presets).",
+        "VibeRename's own folders are named without Windows checking them, and a profile kept on a server is not opened: then only help and version answer, every other command is refused (error.state profile_off_pc), and an output inside those folders is refused (own_folder) by its text alone.",
     ],
     on_panic: Some(panic_marks_run),
     on_refused: Some(copy_refused),
@@ -498,15 +501,163 @@ pub fn execute(args: &[OsString], env: &mut Env) -> (String, i32) {
         panic!("a panic on request (VIBERENAME_DEV_PANIC)");
     }
     let (places, probe) = (env.places, env.probe);
-    let world = core::World { places, probe, write: &guard::write_output, protected: Protected::for_this_process(own(env)), elevated: guard::elevation(), cwd: cwd() };
-    core::execute(&APP, args, &world, prepare, |(), call| body(call, env))
+    let elevated = guard::elevation();
+    // The own folders off this PC (a profile kept on a server) are never opened: left out of the
+    // protected list (which opens what it holds), an output inside one refused by its text, every
+    // command but help and version refused (`profile_off_pc`).
+    let (here, off_pc): (Vec<PathBuf>, Vec<PathBuf>) = own(env).into_iter().partition(|p| on_this_pc(p));
+    if let Some(refused) = off_pc_refusal(args, places, elevated, &off_pc, &dos_target) {
+        return refused;
+    }
+    let world = core::World { places, probe, write: &guard::write_output, protected: Protected::for_this_process(here), elevated, cwd: cwd() };
+    core::execute(&APP, args, &world, prepare, |(), call| if off_pc.is_empty() { body(call, env) } else { core::Outcome::fail(profile_off_pc()) })
 }
 
 /// Run one command line for the companion's `main` (core's `run`: the panic hook first, then the
 /// one document printed to stdout); the exit code: 0 done, 1 not done, 2 the line was wrong.
 pub fn run(args: &[OsString], env: &mut Env) -> i32 {
-    let _ = LOCAL_DATA.set(env.local_data.clone());
+    // The hooks write into the runs folder: only one on this PC is handed to them.
+    if on_this_pc(&env.local_data) {
+        let _ = LOCAL_DATA.set(env.local_data.clone());
+    }
     core::run(&APP, || (), |_| execute(args, env))
+}
+
+// ---------- a profile kept off this PC (the known folders fetched unverified) ----------
+//
+// The exe names the app's folders without Windows checking that they are there
+// (`host::paths_unverified`): that check opens the folder, so AppData redirected to a share (HKCU
+// `User Shell Folders`, no administrator needed) would be contacted with the person's sign-in
+// before any rule here saw its text. The text is judged here instead (`on_this_pc`).
+
+/// The state of a command refused because VibeRename's own folders are not on this PC.
+pub const PROFILE_OFF_PC: &str = "profile_off_pc";
+
+/// No server known and none connected: an own folder on a share is never taken as known here.
+struct NoServers;
+
+impl Places for NoServers {
+    fn remembered(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn connected(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Whether one of the app's own folders is on this PC, told from its text and Windows' own tables
+/// (nothing on a server is opened): it passes the path rule with no server known, and the guard's
+/// walk judges every step local (a junction by its target). A drive letter mapped to a share, a
+/// junction onto a share, a symbolic link, an odd name, a placeholder or Windows' own error count
+/// as not on this PC; a folder that is not there yet counts as on it (its text is local).
+pub fn on_this_pc(p: &Path) -> bool {
+    let Ok(c) = guard::check_path(p, Path::new(""), &NoServers) else { return false };
+    matches!(guard::walk(&c, guard::WalkRules { junctions: true, ..guard::WalkRules::default() }), Ok(_) | Err(WalkRefusal::Missing { .. }))
+}
+
+/// The refusal of a command that needs VibeRename's own folders when they are not on this PC.
+fn profile_off_pc() -> core::Failure {
+    core::Failure::refused("VibeRename's own folders are on another computer (this user's profile is kept on a server), so they were not opened and nothing was done.", PROFILE_OFF_PC)
+}
+
+/// What Windows' drive table says a drive letter is (`QueryDosDeviceW` on `X:`: this logon
+/// session's table, read locally; nothing is opened or contacted): its first target, as units.
+fn dos_target(letter: u16) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let name = [letter, u16::from(b':'), 0];
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: a NUL-ended device name and a buffer of the length given.
+    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(n);
+    buf.truncate(end);
+    Some(buf)
+}
+
+/// A path's text for comparing with a folder off this PC, nothing opened: absolute and verbatim
+/// (`cli_guard::verbatim`, text), the verbatim prefix taken off (`\\?\UNC\srv` is `\\srv`), a drive
+/// letter that `table` maps to a share written as that share (the redirector's `\;Z:…\srv\share`,
+/// `\??\UNC\srv\share` for a `subst` onto one) and a `subst` onto a local path followed (at most
+/// four times), then lower case with no trailing separator.
+fn share_key(p: &Path, table: &dyn Fn(u16) -> Option<Vec<u16>>) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let starts = |v: &[u16], pre: &str| v.len() >= pre.len() && String::from_utf16_lossy(&v[..pre.encode_utf16().count()]).eq_ignore_ascii_case(pre);
+    let mut v: Vec<u16> = guard::verbatim(p, Path::new("")).as_os_str().encode_wide().collect();
+    for _ in 0..4 {
+        if starts(&v, r"\\?\UNC\") {
+            v = [w(r"\\"), v[8..].to_vec()].concat();
+        } else if starts(&v, r"\\?\") {
+            v = v[4..].to_vec();
+        }
+        let letter = v.len() >= 2 && v[1] == u16::from(b':') && v[0] < 128 && (v[0] as u8).is_ascii_alphabetic();
+        let Some(target) = letter.then(|| table(v[0])).flatten() else { break };
+        let rest = v[2..].to_vec();
+        if starts(&target, r"\??\UNC\") {
+            v = [w(r"\\"), target[8..].to_vec(), rest].concat();
+            break;
+        }
+        if starts(&target, r"\??\") {
+            v = [target[4..].to_vec(), rest].concat();
+            continue;
+        }
+        // A redirector's name for the drive: the share follows its `\;X:<id>` part.
+        let t = String::from_utf16_lossy(&target);
+        if let Some(at) = t.rfind(r"\;").and_then(|i| t[i + 2..].find('\\').map(|j| i + 2 + j + 1)) {
+            v = [w(r"\\"), w(&t[at..]), rest].concat();
+        }
+        break;
+    }
+    String::from_utf16_lossy(&v).to_lowercase().trim_end_matches('\\').to_string()
+}
+
+/// `path` is one of `folders` or inside one, by text only (`share_key`, whole parts).
+fn inside_by_share(path: &Path, folders: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> bool {
+    let k = share_key(path, table);
+    folders.iter().map(|f| share_key(f, table)).any(|f| !f.is_empty() && (k == f || k.strip_prefix(&f).is_some_and(|r| r.starts_with('\\'))))
+}
+
+/// The output files a line names, as core checks them: `--out`, then the command's own output
+/// options and positionals, each with the endings it takes.
+fn output_texts<'a>(p: &'a core::Parsed) -> Vec<(&'static str, &'static [&'static str], &'a OsStr)> {
+    let mut v: Vec<(&'static str, &'static [&'static str], &'a OsStr)> = Vec::new();
+    let opts = || p.command.options.iter().chain(p.via.map_or(&[][..], |w| w.options));
+    if p.via.is_none() && !p.command.hidden && !opts().any(|o| o.name == "--out")
+        && let Some(t) = p.text("--out")
+    {
+        v.push(("--out", &[".json"], t));
+    }
+    for o in opts() {
+        if let core::Type::File(allowed) = o.ty
+            && let Some(t) = p.text(o.name)
+        {
+            v.push((o.name, allowed, t));
+        }
+    }
+    for (a, t) in p.command.args.iter().zip(&p.args) {
+        if let core::Type::File(allowed) = a.ty {
+            v.push((a.name, allowed, t.as_os_str()));
+        }
+    }
+    v
+}
+
+/// The refusal of an output file inside an own folder that is not on this PC (`off_pc`), by its
+/// text alone (`inside_by_share`: case-blind, whole parts, a mapped drive letter through its share
+/// from the drive table), in core's shape (`own_folder`), before core runs the line: nothing is
+/// opened there and nothing is written, so the window's files can never be replaced through a
+/// share's spelling. None: core judges the line as always.
+fn off_pc_refusal(args: &[OsString], places: &dyn Places, elevated: Option<bool>, off_pc: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> Option<(String, i32)> {
+    if off_pc.is_empty() {
+        return None;
+    }
+    let p = core::parse(&APP, args).ok()?;
+    let cwd = cwd();
+    let (option, allowed, v) = output_texts(&p).into_iter().find(|(_, _, v)| guard::check_path(Path::new(v), &cwd, places).is_ok_and(|c| inside_by_share(c.as_path(), off_pc, table)))?;
+    let f = core::file_refusal(&APP, option, allowed, Path::new(v), PathRefusal::OwnFolder);
+    Some((core::render::<()>(&APP, elevated, Some(p.name()), None, Some(&f)), 1))
 }
 
 /// `--limit` as given or as the table defaults it; `default` where the table gives none
