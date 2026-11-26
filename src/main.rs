@@ -72,7 +72,8 @@ fn main() -> Result<(), slint::PlatformError> {
     // old binding is gone (`dev_probe`, review RRF-2).
     #[cfg(feature = "dev-hooks")]
     let paths = dev_probe(paths);
-    let prefs = viberename::prefs::Store::new(paths.config.join("prefs.json"));
+    // Locked: the command line writes presets into the same file (`presets save` / `delete`).
+    let prefs = viberename::prefs::Store::new(paths.config.join("prefs.json")).locked();
     let ui = viberename::window(prefs.clone())?;
     // The one place that names the real release-list fetcher (tests/pe.rs checks it): every test
     // hands the controller a fake, so no test goes online. This exe's unit-test build has no
@@ -172,7 +173,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ran = ui.run();
     APP.with(|a| *a.borrow_mut() = None);
-    prefs.flush(); // a change from the last moments, still on its way to disk
+    // A change from the last moments, still on its way to disk; the lock waited for at most
+    // 300 ms (`store_lock::EXIT_WAIT`), so a command line holding it cannot eat the exit.
+    prefs.flush_at_exit();
     ran
 }
 

@@ -50,7 +50,19 @@ pub struct Store<T> {
     aside: Arc<AtomicBool>,
     /// A garbled file found after start was kept aside and replaced: told at the next change.
     kept_aside: Arc<AtomicBool>,
+    /// Every write runs under the file's lock (`store_lock`, F17): prefs.json, whose presets the
+    /// command line also writes (`presets save` / `presets delete`).
+    locked: bool,
+    /// A write was refused by a read-only file planted at the lock's name (`Blocked::NotOurs`, one
+    /// the window cannot clear; a writable one it clears itself): the changes wait in memory.
+    not_ours: Arc<AtomicBool>,
+    /// `not_ours` was told (once, until a write goes through again).
+    not_ours_told: Arc<AtomicBool>,
 }
+
+/// The window's words for a read-only file planted at the settings' lock name (the family's
+/// sentence, as VibeBoot's "journal.json.lock is not VibeBoot's; remove it").
+pub const NOT_OURS: &str = "prefs.json.lock is not VibeRename's; remove it, or the settings are not saved";
 
 impl<T> Clone for Store<T> {
     fn clone(&self) -> Self {
@@ -63,6 +75,9 @@ impl<T> Clone for Store<T> {
             blind: self.blind.clone(),
             aside: self.aside.clone(),
             kept_aside: self.kept_aside.clone(),
+            locked: self.locked,
+            not_ours: self.not_ours.clone(),
+            not_ours_told: self.not_ours_told.clone(),
         }
     }
 }
@@ -133,7 +148,19 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
             blind: Default::default(),
             aside: Default::default(),
             kept_aside: Default::default(),
+            locked: false,
+            not_ours: Default::default(),
+            not_ours_told: Default::default(),
         }
+    }
+
+    /// This store's writes take the file's lock (`store_lock::for_window`): a file the command
+    /// line writes too. Held by it for the whole wait: nothing is written and the changes wait for
+    /// the next write (as for a file that cannot be read right now); where no lock can be made
+    /// (a folder the guard refuses), the file is written as before.
+    pub fn locked(mut self) -> Store<T> {
+        self.locked = true;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -172,6 +199,12 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
         self.kept_aside.swap(false, Ordering::Relaxed)
     }
 
+    /// Whether a write was refused by a read-only file planted at the lock's name (`NOT_OURS`)
+    /// and the window has not said so yet: true once, until a write goes through again.
+    pub fn take_not_ours(&self) -> bool {
+        self.not_ours.load(Ordering::Relaxed) && !self.not_ours_told.swap(true, Ordering::Relaxed)
+    }
+
     /// One change of this window's: kept until it is in the file. Nothing is read here (the UI
     /// thread calls it): a thread writes it (`flush`; exit flushes the last one).
     pub fn change(&self, f: Change<T>) {
@@ -187,11 +220,38 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
     /// (never written over), and a garbled or missing one is replaced by this window's own prefs
     /// with the changes.
     pub fn flush(&self) {
+        self.flush_within(crate::store_lock::WINDOW_WAIT);
+    }
+
+    /// The exit's flush: the lock waited for at most `store_lock::EXIT_WAIT` (300 ms), so a
+    /// command line holding it cannot eat the exit's time.
+    pub fn flush_at_exit(&self) {
+        self.flush_within(crate::store_lock::EXIT_WAIT);
+    }
+
+    fn flush_within(&self, wait: std::time::Duration) {
         let _w = lock(&self.write);
         let n = lock(&self.changes).len();
         if n == 0 {
             return;
         }
+        // A writable file planted at the lock's name is cleared by `for_window` itself.
+        let _held = if self.locked {
+            match crate::store_lock::for_window_within(&self.path, wait) {
+                Ok(h) => h,
+                // Held by the command line for the whole wait: nothing written, the changes wait
+                // and go with the next write (the next change, or the exit).
+                Err(crate::store_lock::Blocked::Busy) => return,
+                // A read-only file planted there: never written until it is gone; the changes
+                // wait in memory and the window says so once (`take_not_ours`).
+                Err(crate::store_lock::Blocked::NotOurs) => {
+                    self.not_ours.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let base = match std::fs::read(&self.path) {
             Ok(b) => match serde_json::from_slice::<T>(&b) {
                 Ok(v) => {
@@ -219,6 +279,8 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
         if ok {
             lock(&self.changes).drain(..n);
             *lock(&self.own) = v;
+            self.not_ours.store(false, Ordering::Relaxed);
+            self.not_ours_told.store(false, Ordering::Relaxed);
             // Kept aside and replaced: now it is true to say so. Start already said so for the
             // file garbled then.
             if self.aside.swap(false, Ordering::Relaxed) && !self.broken.swap(false, Ordering::Relaxed) {

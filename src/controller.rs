@@ -2233,6 +2233,10 @@ impl App {
         if self.store.take_kept_aside() {
             self.toast("prefs.json was damaged: it was kept as prefs.json.broken, and the settings were saved afresh", ToastKind::Error);
         }
+        // A read-only file planted at the settings' lock name: told once (the changes wait).
+        if self.store.take_not_ours() {
+            self.toast(prefs::NOT_OURS, ToastKind::Error);
+        }
     }
 
     // ---------- for the tests ----------

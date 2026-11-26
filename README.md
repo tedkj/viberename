@@ -27,9 +27,10 @@ plan, once, and only if every file is still the one the plan saw.
 | `plan <folder or files...> --steps <json or @file>` (or `--preset <name>`) | Works out the new names with the app's steps and preview, saves the plan. Changes nothing. Options: `--subfolders`, `--what files\|folders\|both`, `--filter`, `--sort`, `--descending`, `--hidden`, `--exclude <path>` (repeats: leaves that item out, as unticking its row does), `--show all\|renames\|problems`, `--limit` |
 | `apply <plan id>` | Renames as planned, through the undo journal |
 | `undo <id>` | Undoes that batch, as the window's Undo does (the id is always given: `history` lists them) |
-| `recover <id> --old-names \| --new-names` | Settles a rename or undo that was cut short (the exe killed, the PC off), so every item ends with its old or its new name |
+| `recover <id> --old-names \| --new-names \| --give-up` | Settles a rename or undo that was cut short (the exe killed, the PC off), so every item ends with its old or its new name; `--give-up` is the window's Give up: finish, and give up on the items on a drive that is gone for good |
 | `history [--all] [<id>]` | The batches that can still be undone and the interrupted ones; `--all` every batch kept; with an id, that batch's items |
 | `presets` | The presets saved in the window, with their steps |
+| `presets save <name> --steps <json or @file>`, `presets delete <name>` | Saves or deletes a preset, as the window's Save preset and Delete preset do (a VibeRename window open now shows the change when it starts again) |
 | `start apply <plan id>` | Runs `apply` in the background and answers at once with a run id: for big plans. One at a time. `--out <file.json>` puts the run file there instead of the app's runs folder |
 | `status <run id or run file>` | A background apply's state, progress and, at the end, its report (a run file's path for a run started with `--out`) |
 | `stop <run id>` | Stops a background apply between two items (its batch then waits as interrupted for `recover`) |
@@ -46,6 +47,13 @@ are capped by `--limit`, with the full count beside them.
 
 A rename cut short (an agent's timeout killing `apply`, say) blocks only plans over its own
 items: `apply` names it, `history` lists it, and `recover` settles it without the window.
+
+A share works as in the window's folder field: `plan "\\nas\photos"` opens it, and `apply`,
+`undo` and `recover` of that plan take `--share \\nas\photos` to say so again (not needed for a
+server with a drive letter mapped to it). A plan or journal file never makes a server known by
+itself. With a roaming or redirected profile, only what needs the folder kept on the server is
+refused (`profile_off_pc`): the presets when the settings are there, everything but the presets
+when the local data is.
 
 ```
 > VibeRename-cli.exe plan "C:\Photos\Trip" --steps "[{\"kind\":\"replace\",\"find\":\"IMG_\",\"with\":\"Trip-\"}]" --filter "*.jpg"

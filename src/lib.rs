@@ -17,6 +17,7 @@ pub mod prefs;
 pub mod preview;
 pub mod rules;
 pub mod scan;
+pub mod store_lock;
 pub mod text;
 pub mod trust;
 

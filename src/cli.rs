@@ -6,8 +6,9 @@
 //! writes `--out` through the guard, prints the one document and answers a panic. The tests drive
 //! it through `execute` with a scratch folder and fake movers.
 //!
-//! What it never does: no window, dialog or tray, no elevation, no network, no write to the
-//! window's settings (prefs.json is read for presets, never written). Exactly one JSON document
+//! What it never does: no window, dialog or tray, no elevation, no network of its own; of the
+//! window's settings (prefs.json) only the presets are written (`presets save` / `delete`, under
+//! the lock the window's settings store takes, `store_lock`). Exactly one JSON document
 //! goes to stdout (pretty-printed, two spaces, ending in a newline); nothing goes to stderr, a
 //! panic included (core's panic hook).
 //!
@@ -254,6 +255,10 @@ pub const STATES: &[&str] = &[
     "relative_place",
     // VibeRename's own folders are not on this PC (a profile kept on a server)
     PROFILE_OFF_PC,
+    // presets save / delete: the window's settings file held by another writer for the whole wait
+    "settings_busy",
+    // recover --give-up: more items out of reach than the batch said were waiting
+    "waiting_grew",
 ];
 
 /// The most `--exclude`s one plan takes, and the ceiling of every item list's `--limit` (the
@@ -268,7 +273,7 @@ pub static APP: core::App = core::App {
     version: crate::VERSION,
     purpose: "Renames many files and folders at once with a stack of steps, with a preview before and an undo after, safe even through a crash. It never replaces a file or folder, and it changes nothing until a plan is applied.",
     internal: BUG,
-    servers: "that has no drive letter mapped to it and that VibeRename does not remember from renaming in or opening a folder on it",
+    servers: "that has no drive letter mapped to it, that VibeRename does not remember from renaming in or opening a folder on it, and that this command line does not name itself (plan's paths, --share)",
     commands: &[PLAN, APPLY, UNDO, RECOVER, HISTORY, PRESETS, START, STATUS, STOP, RUNS, core::HELP, core::VERSION, DETACHED],
     topics: &[core::Topic { name: "steps", purpose: "Every step kind with its fields and worked examples (before and after names), so --steps can be written without guessing.", body: steps_topic }],
     states: STATES,
@@ -283,8 +288,9 @@ pub static APP: core::App = core::App {
         "Plans are kept in VibeRename's own local data folder (plans) and removed 30 days after they were made. That folder and the journal are used only as themselves: a link at either, or in either, is refused (error.state link), never followed.",
         "Names and paths are given exactly as they are. A name that is not valid Unicode is given lossily with \"lossy\": true, and is never renamed.",
         "Times are local, with their offset (RFC 3339). Sizes are in bytes.",
-        "This exe never opens a window, never asks for administrator rights, never goes online, and never changes the window's settings (prefs.json is only read, for presets).",
-        "VibeRename's own folders are named without Windows checking them, and a profile kept on a server is not opened: then only help and version answer, every other command is refused (error.state profile_off_pc), and an output inside those folders is refused (own_folder) by its text alone.",
+        "This exe never opens a window, never asks for administrator rights and never goes online. Of the window's settings (prefs.json) it changes only the presets, with presets save and presets delete, under the lock the window's own settings store takes.",
+        "A share is opened only on a server the person uses: one with a drive letter mapped to it, the window's last folder, or one this command line names itself (plan's paths, --share). A plan or batch file never makes a server known. Links on a share are the server's to follow, as in the window.",
+        "VibeRename's own folders are named without Windows checking them, and one kept on a server (a roaming or redirected profile) is never opened: a command that needs it is refused (error.state profile_off_pc): with the settings folder there, presets and plan --preset (and the window's last folder is not remembered); with the local data folder there, everything but help, version and presets. An output inside such a folder is refused (own_folder) by its text alone.",
     ],
     on_panic: Some(panic_marks_run),
     on_refused: Some(copy_refused),
@@ -294,7 +300,7 @@ pub static APP: core::App = core::App {
 const PLAN: core::Cmd = core::Cmd {
     name: "plan",
     purpose: "Works out new names with VibeRename's steps and saves them as a plan. Changes nothing on disk.",
-    args: &[core::Arg { name: "paths", ty: core::Type::Path, required: true, many: true, meaning: "One folder: what is in it (with --subfolders, in its subfolders too). One file, or several paths: exactly those items. Not VibeRename's own folders." }],
+    args: &[core::Arg { name: "paths", ty: core::Type::Path, required: true, many: true, meaning: "One folder: what is in it (with --subfolders, in its subfolders too). One file, or several paths: exactly those items. Not VibeRename's own folders. A share typed here (\\\\server\\share\\...) is opened as the window's folder field opens it: its server is taken as one you use for this plan (apply, undo and recover of it need that share named again with --share, unless a drive letter is mapped to the server or VibeRename remembers it)." }],
     options: &[
         core::Opt::value("--steps", core::Type::Json, core::Def::None, "The steps, a JSON array (help steps lists every kind with examples), or @file to read the array from a file (a regular file of at most 1 MiB)."),
         core::Opt::value("--preset", core::Type::Text("preset name"), core::Def::None, "The steps of a preset saved in the window (case-blind name; the presets command lists them), instead of --steps."),
@@ -324,8 +330,8 @@ const APPLY: core::Cmd = core::Cmd {
     name: "apply",
     purpose: "Carries out a saved plan through VibeRename's journal (crash-safe, undoable), exactly as planned, once. It runs until it is done, however big the plan: for a big one (thousands of items, or on a network share) use start apply, since a caller that ends apply on a timeout leaves an interrupted batch (history, recover).",
     args: &[core::Arg { name: "plan id", ty: core::Type::Text("plan id"), required: true, many: false, meaning: "The id plan printed (digits and a dash). Plans are read from VibeRename's own plans folder only (a path is refused), and only while they are at most 30 days old." }],
-    options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many rows in items (failed rows first); items_total and more say what was cut. Under start, at most 200.")],
-    examples: &["apply 001795410101797-63196"],
+    options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many rows in items (failed rows first); items_total and more say what was cut. Under start, at most 200."), SHARE],
+    examples: &["apply 001795410101797-63196", r"apply 001795410101797-63196 --share \\nas\photos"],
     result: "summary, then applied { plan, undo, counts { renamed, failed }, items [ { from, to, result, reason, note } ], items_total, more }: as the run itself reports it, failed rows listed first (reason a code, note the engine's words); undo is the batch id for undo. A plan counts as applied from the moment its run starts: one whose batch is rolled back later (by recover or by the window) is not applied again, and one whose apply was killed before its first rename is used up too, with nothing renamed (make a new plan). error.code partial (exit 1, result kept): some items renamed and some not, or all renamed but the journal not finished (error.state interrupted, error.items [ { batch, folder, time } ]: recover settles it). Refused with error.code changed and error.items [ { path, why } ], nothing renamed, when any item is no longer what the plan saw, a new name is taken now, or a planned folder is gone or is not the folder the plan was made in. The plan file is not taken as written: apply works the plan out again from its saved source, view, steps and left-out rows, as plan did, and every saved row (folder, old and new name, status, file id, size and time) and folder must equal the result (else changed, nothing renamed, the plan still unused); ready is computed then, never read; a plan file whose steps do not read or whose rows or folders lack the file ids this drive keeps is refused (error.state damaged). While it renames, the planned folders are held (none of them, nor a folder above one, can be renamed or swapped meanwhile), and each item is opened inside its held folder as itself and renamed by that handle only when it is still the very file the plan saw (its file id; its size and time where the drive keeps no ids): anything else at its name, a link among them, is left alone (result failed, reason changed), and an item whose folder below a renamed folder is not reached as itself is left alone (reason folder_changed). Every planned folder is reached again right before renaming, as plan reaches it (local folders walked step by step and never through a link but a junction onto a local drive or mounted volume; folders on a server the person uses by the path rule and a probe, links on the share followed by the server): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing renamed. Refused (error.state): not_ready; done (applied already, its batch in detail); interrupted (this plan's apply, or another batch over the same items, was cut short: error.items [ { batch, folder, time } ], see recover; an interrupted batch elsewhere does not block); own_folder. busy (error.state running) while another apply of the same plan, or another VibeRename over the same items, runs, or when another apply over the same folders started at the same moment and its batch is the earlier one (error.items names it; nothing renamed, and the plan stays applicable). An apply in which no item could be renamed leaves no batch, and its plan stays applicable.",
     values: &[("result", &["renamed", "failed"]), ("reason", &["in_use", "denied", "taken", "gone", "changed", "folder_changed", "write_protected", "name_refused", "too_long", "journal", "put_back", "stranded", "failed"])],
     startable: true,
@@ -337,7 +343,7 @@ const UNDO: core::Cmd = core::Cmd {
     name: "undo",
     purpose: "Renames one batch back, exactly as the window's Undo does. Items renamed, moved or deleted since are left as they are.",
     args: &[core::Arg { name: "batch id", ty: core::Type::Text("batch id"), required: true, many: false, meaning: "The batch to undo, always given: apply prints it, history lists them. undo never picks a batch by itself (the newest may be a rename made in the window)." }],
-    options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many entries in each of items, left_alone and failed; the _total keys and more say what was cut.")],
+    options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many entries in each of items, left_alone and failed; the _total keys and more say what was cut."), SHARE],
     examples: &["undo 001795410101846-17420-000"],
     result: "summary, then undo { id, undone, items [ { from, to } ], items_total, left_alone [ { path, reason, detail } ], left_alone_total, failed [ { path, reason, detail } ], failed_total, still_to_undo, more }. reason is a code, detail the engine's words. still_to_undo counts items that could not be looked at (a drive away): a later undo takes them. error.code partial when some items were undone and some not; changed or io when none was. Refused with error.state: interrupted (this batch was cut short: see recover), interrupted_newer, newer_batch (undo the newer one first), undone, nothing_left, given_up, away, other_volume, folder_changed, blocked; busy (running) while another VibeRename runs it. Every folder of the batch is reached first, as plan reaches folders (local ones walked step by step and never through a link but a junction onto a local drive or mounted volume; ones on a server the person uses by the path rule and a probe, links on the share followed by the server; a server the batch file names is never taken as one the person uses, and every folder's text is judged before any is reached): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing undone. A batch file that is not one VibeRename wrote (it does not read, or it lacks the file ids VibeRename records on a drive that keeps them) is refused (error.state damaged). The batch's folders are held while it runs, and each item is opened inside its held folder as itself and renamed back by that handle only when it is the very file the batch renamed (its file id where the drive keeps ids): anything else at its name is left alone (reason changed). busy only when another VibeRename holds the batch's claim.",
     values: &[("reason", &["renamed_since", "replaced", "changed", "away", "other_volume", "folder_changed", "folder_left", "ambiguous", "not_found", "unknown", "failed"])],
@@ -351,13 +357,29 @@ const RECOVER: core::Cmd = core::Cmd {
     options: &[
         core::Opt::flag("--old-names", "Every item ends with its name from before the rename. For an interrupted rename that rolls it back; for an interrupted undo it finishes the undo."),
         core::Opt::flag("--new-names", "Every item ends with its new name. For an interrupted rename that finishes it; for an interrupted undo it rolls the undo back."),
+        core::Opt::flag("--give-up", "The window's Give up: finish the batch and give up on the items it cannot reach (a drive gone for good). Those keep whatever names they have, are no longer this batch's to undo, and the batch is closed, so it no longer blocks plans over them. It gives up on the items the batch says are waiting (history <id>), no more: when more are out of reach now, nothing is done (error.state waiting_grew) and the batch says the new number, for a second recover --give-up."),
         core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many entries in each of items and left; the _total keys and more say what was cut."),
+        SHARE,
     ],
-    examples: &["recover 001795410101846-17420-000 --old-names"],
-    result: "summary, then recovered { batch, kind (rename or undo: what was cut short), ended (old_names or new_names), state, counts { moved, settled, left, still_out_of_reach }, items [ { from, to } ], items_total, left [ { path, reason, detail } ], left_total, more, undo (the batch id when it can be undone) }. state closed: rolled back completely and gone from the journal; interrupted: items out of reach keep it open. Every item is found by its file id first; items out of reach (a drive away) or that cannot be told apart are left as they are, and then error.code is partial (exit 1, result kept) and the batch stays interrupted: run recover again once they are back. recover changes no plan: the plan whose apply made the batch counts as applied already (see apply). busy (error.state running) while another VibeRename runs or recovers it; refused (error.state done, undone, ...) when it was not interrupted, or (claim_blocked, error.path) when a folder or read-only file VibeRename did not make is where the batch's claim file goes and could not be cleared. Every folder of the batch is reached first, as undo reaches them; one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing changed; a batch file VibeRename did not write is refused (error.state damaged), and each item is moved by handle inside its held folder only when it is the very file the batch renamed (reason changed otherwise), as undo moves them. A link where the batch's claim file goes is refused (error.state link, error.path).",
+    examples: &["recover 001795410101846-17420-000 --old-names", "recover 001795410101846-17420-000 --give-up"],
+    result: "summary, then recovered { batch, kind (rename or undo: what was cut short), ended (old_names or new_names), state, counts { moved, settled, left, still_out_of_reach, given_up }, items [ { from, to } ], items_total, left [ { path, reason, detail } ], left_total, more, undo (the batch id when it can be undone) }. With --give-up, ended is the finish (new_names for a rename, old_names for an undo) and given_up counts the items given up on (listed in left, reason away; partial only when more are left); error.code changed (error.state waiting_grew, result { summary, waiting }) when more are out of reach than the batch said, nothing done. state closed: rolled back completely and gone from the journal; interrupted: items out of reach keep it open. Every item is found by its file id first; items out of reach (a drive away) or that cannot be told apart are left as they are, and then error.code is partial (exit 1, result kept) and the batch stays interrupted: run recover again once they are back. recover changes no plan: the plan whose apply made the batch counts as applied already (see apply). busy (error.state running) while another VibeRename runs or recovers it; refused (error.state done, undone, ...) when it was not interrupted, or (claim_blocked, error.path) when a folder or read-only file VibeRename did not make is where the batch's claim file goes and could not be cleared. Every folder of the batch is reached first, as undo reaches them; one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing changed; a batch file VibeRename did not write is refused (error.state damaged), and each item is moved by handle inside its held folder only when it is the very file the batch renamed (reason changed otherwise), as undo moves them. A link where the batch's claim file goes is refused (error.state link, error.path).",
     values: &[("state", &["closed", "done", "partly_undone", "undone", "interrupted"]), ("kind", &["rename", "undo"])],
-    one_of: &[&["--old-names", "--new-names"]],
+    one_of: &[&["--old-names", "--new-names", "--give-up"]],
     ..core::Cmd::EMPTY
+};
+
+/// The most `--share`s one line takes.
+const SHARE_MAX: usize = 8;
+
+/// `--share` (apply, undo, recover): a share the caller names, whose server is then one the person
+/// uses for this command only, as a share typed into plan's paths is for plan. A plan or batch
+/// file never names one (it is the caller's text, never the file's).
+const SHARE: core::Opt = core::Opt {
+    name: "--share",
+    kind: core::Kind::Repeat(SHARE_MAX),
+    ty: core::Type::Text("share"),
+    default: core::Def::None,
+    meaning: "A share the plan's or batch's folders are on, as \\\\server\\share: that server is taken as one you use for this command, as a share typed into plan's paths is for plan (a plan or batch file never makes a server known). Needed only for a server with no drive letter mapped to it that VibeRename does not remember. Every folder is still judged by the path rule. At most 8.",
 };
 
 const HISTORY: core::Cmd = core::Cmd {
@@ -378,9 +400,14 @@ const HISTORY: core::Cmd = core::Cmd {
 
 const PRESETS: core::Cmd = core::Cmd {
     name: "presets",
-    purpose: "Lists the presets saved in the window, with their steps (read only).",
-    examples: &["presets"],
-    result: "summary, then presets [ { name, steps } ]: steps in the form --steps takes.",
+    purpose: "Lists the presets saved in the window, with their steps; presets save and presets delete change them as the window's Save preset and Delete preset do.",
+    args: &[
+        core::Arg { name: "action", ty: core::Type::Words(&["save", "delete"]), required: false, many: false, meaning: "Left out: list them. save: keep --steps under the name (a preset of that name, case-blind, is replaced in its place; else it is added last). delete: remove the preset of that name." },
+        core::Arg { name: "name", ty: core::Type::Text("preset name"), required: false, many: false, meaning: "The preset's name, with save and delete (blanks at either end dropped, as the window drops them; at most 200 characters)." },
+    ],
+    options: &[core::Opt::value("--steps", core::Type::Json, core::Def::None, "With save: the steps, a JSON array (help steps lists every kind), or @file to read the array from a file (a regular file of at most 1 MiB).")],
+    examples: &["presets", r#"presets save "Clean names" --steps "[{\"kind\":\"cleanup\"}]""#, r#"presets delete "Clean names""#],
+    result: "summary, then presets [ { name, steps } ]: steps in the form --steps takes. save: summary, preset { name, steps }, replaced (the steps it had before, or null when it is new). delete: summary, deleted { name, steps } (presets save with those steps puts it back, last). save and delete write the window's settings file (prefs.json) under the lock the window's own settings store takes, change nothing else in it, and never write a file that does not read as its settings (error.state damaged); busy (error.state settings_busy) when the lock stayed taken for 5 s. A VibeRename window open now keeps its own list until it starts again.",
     ..core::Cmd::EMPTY
 };
 
@@ -477,6 +504,9 @@ fn prepare(p: &core::Parsed) -> Result<(), core::Usage> {
 /// `--out`).
 fn body(call: &core::Call, env: &mut Env) -> core::Outcome<J> {
     let p = call.parsed();
+    if let Err(d) = shares_ok(p, env.places) {
+        return core::Outcome { result: d.result, error: d.error.map(|e| *e) };
+    }
     let done = match (p.name(), p.started_by()) {
         ("apply", Some("start")) => start_cmd(p, call, env),
         ("apply", Some(CHILD)) => Ok(detached(p, call, env)),
@@ -485,7 +515,7 @@ fn body(call: &core::Call, env: &mut Env) -> core::Outcome<J> {
         ("undo", _) => undo_cmd(p, env),
         ("recover", _) => recover_cmd(p, env),
         ("history", _) => history_cmd(p, env),
-        ("presets", _) => presets_cmd(env),
+        ("presets", _) => presets_cmd(p, call, env),
         ("status", _) => status_cmd(p, call, env),
         ("stop", _) => stop_cmd(p, call, env),
         ("runs", _) => runs_cmd(p, call, env),
@@ -505,17 +535,95 @@ pub fn execute(args: &[OsString], env: &mut Env) -> (String, i32) {
     if std::env::var_os("VIBERENAME_DEV_PANIC").is_some() {
         panic!("a panic on request (VIBERENAME_DEV_PANIC)");
     }
-    let (places, probe) = (env.places, env.probe);
+    let probe = env.probe;
     let elevated = guard::elevation();
     // The own folders off this PC (a profile kept on a server) are never opened: left out of the
-    // protected list (which opens what it holds), an output inside one refused by its text, every
-    // command but help and version refused (`profile_off_pc`).
-    let (here, off_pc): (Vec<PathBuf>, Vec<PathBuf>) = own(env).into_iter().partition(|p| on_this_pc(p));
-    if let Some(refused) = off_pc_refusal(args, places, elevated, &off_pc, &dos_target) {
+    // protected list (which opens what it holds), an output inside one refused by its text, and a
+    // command that needs one refused (`profile_off_pc`, `needs_off_pc`).
+    let (here, off_pc): (Vec<PathBuf>, Vec<PathBuf>) = [env.config.clone(), env.local_data.clone()].into_iter().partition(|p| on_this_pc(p));
+    let config_off = off_pc.contains(&env.config);
+    let local_off = off_pc.contains(&env.local_data);
+    // The servers a share path may name on this line: the person's (a mapped drive letter; the
+    // window's last folder, unless the settings folder is off this PC) and those the caller typed
+    // (plan's paths, --share): never one read from a plan, batch or other file.
+    let places = CallPlaces { inner: env.places, remembered: !config_off, typed: core::parse(&APP, args).map(|p| typed_servers(&p)).unwrap_or_default() };
+    if let Some(refused) = off_pc_refusal(args, &places, elevated, &off_pc, &dos_target) {
         return refused;
     }
-    let world = core::World { places, probe, write: &guard::write_output, protected: Protected::for_this_process(here), elevated, cwd: cwd() };
-    core::execute(&APP, args, &world, prepare, |(), call| if off_pc.is_empty() { body(call, env) } else { core::Outcome::fail(profile_off_pc()) })
+    let world = core::World { places: &places, probe, write: &guard::write_output, protected: Protected::for_this_process(here), elevated, cwd: cwd() };
+    let mut call_env = Env { config: env.config.clone(), local_data: env.local_data.clone(), hook: &mut *env.hook, places: &places, probe, spawn: env.spawn, alive: env.alive, halt: env.halt };
+    core::execute(&APP, args, &world, prepare, |(), call| if needs_off_pc(call.parsed(), config_off, local_off) { core::Outcome::fail(profile_off_pc()) } else { body(call, &mut call_env) })
+}
+
+/// Whether the command needs one of VibeRename's own folders that is off this PC: the settings
+/// folder (presets, plan --preset), or the local data folder (plans, the journal, runs: every
+/// command but presets). help and version need neither.
+fn needs_off_pc(p: &core::Parsed, config_off: bool, local_off: bool) -> bool {
+    let settings = p.name() == "presets" || (p.name() == "plan" && p.given("--preset"));
+    (config_off && settings) || (local_off && p.name() != "presets")
+}
+
+/// The servers a share path may name on one command line (F13): the person's own (`inner`: a drive
+/// letter mapped to it; the window's last folder when `remembered`, i.e. the settings folder is on
+/// this PC), and the servers of shares the caller typed on this line (`typed_servers`).
+struct CallPlaces<'a> {
+    inner: &'a dyn Places,
+    remembered: bool,
+    typed: Vec<String>,
+}
+
+impl Places for CallPlaces<'_> {
+    fn remembered(&self) -> Vec<String> {
+        let mut v = if self.remembered { self.inner.remembered() } else { Vec::new() };
+        v.extend(self.typed.iter().cloned());
+        v
+    }
+    fn connected(&self) -> Vec<String> {
+        self.inner.connected()
+    }
+}
+
+/// The servers of the shares the caller typed on this line, as the window's folder field takes a
+/// typed share: plan's paths, and apply's, undo's and recover's `--share` (also under start and in
+/// the background copy, whose line is apply's own). Only a plain `\\server\share` spelling names a
+/// server here (`cli_guard::classify`); the path rule still judges every path and folder, so a
+/// server form it refuses (`@SSL`, a port, a device spelling) stays refused. Never `--exclude`
+/// (its items are in plan's folders), `--steps @file` or `--out`, and never text from a file.
+fn typed_servers(p: &core::Parsed) -> Vec<String> {
+    let mut texts: Vec<&OsStr> = Vec::new();
+    if p.name() == "plan" && p.via.is_none() {
+        texts.extend(p.args.iter().map(OsString::as_os_str));
+    }
+    if options_of(p).iter().any(|o| o.name == SHARE.name) {
+        texts.extend(p.texts(SHARE.name));
+    }
+    texts
+        .into_iter()
+        .filter_map(|t| match guard::classify(Path::new(t)) {
+            Ok(guard::Form::Share(server)) => Some(server),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The options a parsed line's command declares.
+fn options_of(p: &core::Parsed) -> &'static [core::Opt] {
+    APP.commands.iter().find(|c| c.name == p.name() && !c.hidden).map_or(&[], |c| c.options)
+}
+
+/// apply's, undo's and recover's `--share`s: each a plain share (`\\server\share`, the path rule's
+/// text test passed with the line's servers), else a usage error with the value.
+fn shares_ok(p: &core::Parsed, places: &dyn Places) -> Result<(), Doc> {
+    if !options_of(p).iter().any(|o| o.name == SHARE.name) {
+        return Ok(());
+    }
+    for v in p.texts(SHARE.name) {
+        let plain = matches!(guard::classify(Path::new(v)), Ok(guard::Form::Share(_)));
+        if !plain || guard::check_path(Path::new(v), &cwd(), places).is_err() {
+            return Err(Doc::from(core::usage(&APP, None, "--share takes a share as \\\\server\\share.", Some(v))));
+        }
+    }
+    Ok(())
 }
 
 /// Run one command line for the companion's `main` (core's `run`: the panic hook first, then the
@@ -680,9 +788,16 @@ fn limit(p: &core::Parsed, default: usize) -> usize {
 // core's (checked through the guard before any work, written by the guard's writer). The engine
 // (scan, preview, apply) gets the plain absolute form of a checked path (`engine`).
 
-/// The app's own folders (`config`, `local_data`).
+/// The app's own folders (`config`, `local_data`) that are on this PC: the ones the file system
+/// is asked about (`cli_guard::inside`, `contains` and `Protected` open them).
 fn own(env: &Env) -> Vec<PathBuf> {
-    vec![env.config.clone(), env.local_data.clone()]
+    [env.config.clone(), env.local_data.clone()].into_iter().filter(|p| on_this_pc(p)).collect()
+}
+
+/// The app's own folders kept off this PC (a profile on a server): never opened, so judged by
+/// their text alone (`cli_guard::inside_by_text`).
+fn own_off_pc(env: &Env) -> Vec<PathBuf> {
+    [env.config.clone(), env.local_data.clone()].into_iter().filter(|p| !on_this_pc(p)).collect()
 }
 
 /// A checked path as the engine, the window and the documents keep paths (`C:\x`,
@@ -704,13 +819,13 @@ fn checked(env: &Env, p: &Path) -> Result<Checked, PathRefusal> {
 /// file system, junctions, short names, `subst` and case resolved, the text as a second net)? One
 /// that cannot be told counts as inside: refused, never assumed fine.
 fn inside_own(env: &Env, c: &Checked) -> bool {
-    !matches!(guard::inside(c, &own(env)), Ok(false))
+    !matches!(guard::inside(c, &own(env)), Ok(false)) || guard::inside_by_text(c.as_path(), &own_off_pc(env))
 }
 
 /// Does the checked folder hold one of the app's own folders, or is it one (`cli_guard::
-/// contains`)? One that cannot be told counts as holding one.
+/// contains`)? One that cannot be told counts as holding one. One kept off this PC: by text.
 fn holds_own(env: &Env, c: &Checked) -> bool {
-    !matches!(guard::contains(c, &own(env)), Ok(false))
+    !matches!(guard::contains(c, &own(env)), Ok(false)) || own_off_pc(env).iter().any(|o| guard::inside_by_text(o, &[c.as_path().to_path_buf()]))
 }
 
 /// What the companion does not rename, the same in `plan` and in `apply`'s look right before it
@@ -749,6 +864,10 @@ fn plan_path(env: &Env, label: &str, raw: &OsStr) -> Result<Checked, Doc> {
     }
     let c = guard::check_path(Path::new(raw), &cwd(), env.places).map_err(|r| path_refused(label, raw, r))?;
     // The companion does not rename the app's own data (a): a path given inside its folders.
+    // One kept off this PC: by its text, before anything opens the path.
+    if guard::inside_by_text(c.as_path(), &own_off_pc(env)) {
+        return Err(path_refused(label, raw, PathRefusal::OwnFolder));
+    }
     match guard::inside(&c, &own(env)) {
         Ok(false) => Ok(c),
         Ok(true) => Err(path_refused(label, raw, PathRefusal::OwnFolder)),
@@ -3222,12 +3341,15 @@ fn recover_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
     let Some(id) = a.to_str().filter(|s| is_batch_id(s)).map(String::from) else {
         return Err(Doc::from(core::usage(&APP, None, &format!("That is not a batch id ({EXE} history lists the interrupted ones)."), Some(a))));
     };
-    // Exactly one of the two: core's `one_of`.
+    // Exactly one of the three: core's `one_of`.
+    let give_up = p.flag("--give-up");
     let end = if p.flag("--old-names") { apply::End::OldNames } else { apply::End::NewNames };
     let limit = limit(p, ITEMS_LIMIT);
     let j = journal(env, false)?;
+    // What the batch says is waiting at this first look: what --give-up gives up on, as the
+    // window's question passes on what it showed (RVC6-2), never more.
     // A first look, read only, for the plain refusals; the engine looks again under its claim.
-    let mut mover = match j.load(&id) {
+    let (mut mover, asked, undoing_now) = match j.load(&id) {
         None if j.holds(&id) => return Err(Doc::fail("refused", "That batch's journal file is damaged, so nothing was changed.".into()).also("state", "damaged").also("value", id)),
         None => return Err(Doc::fail("not_found", "There is no batch with that id in the journal.".into()).also("value", id)),
         Some(b) if !b.unfinished() => return Err(Doc::fail("refused", "That batch was not interrupted, so there is nothing to recover; nothing was changed.".into()).also("state", batch_state(&j, &b)).also("value", id)),
@@ -3235,9 +3357,22 @@ fn recover_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
         // real lock), never a listing's guess (RENAME3-N-3).
         // Every folder of the batch reached before the engine opens any (A-Rename-2), the batch's
         // ids required where the volume keeps them (N-4), and its folders held for the run.
-        Some(b) => batch_mover(env, &j, &b, "nothing was changed").map_err(|d| d.also("value", id.clone()))?,
+        Some(b) => (batch_mover(env, &j, &b, "nothing was changed").map_err(|d| d.also("value", id.clone()))?, b.waiting.clone(), b.state == apply::State::Undoing),
     };
-    let (r, undoing) = match apply::recover_to(&j, &id, end, &mut mover, &mut |_, _| {}) {
+    let recovered = if give_up {
+        // The window's Give up (`controller::recover_with`): the engine's own, by handle here.
+        apply::give_up(&j, &id, asked.as_ref(), &mut mover, &mut |_, _| {}).map(|r| (r, undoing_now))
+    } else {
+        apply::recover_to(&j, &id, end, &mut mover, &mut |_, _| {})
+    };
+    let (r, undoing) = match recovered {
+        Ok((r, _)) if r.ask_again.is_some() => {
+            // More out of reach than the batch said: nothing done, the batch says the new number.
+            return Err(Doc::fail("changed", "More of the batch's items are out of reach now than it said were waiting, so nothing was given up on; the batch now says how many are waiting (history <id>).".into())
+                .also("state", "waiting_grew")
+                .also("value", id)
+                .with(o! { "summary": format!("Nothing was given up on: {} items are out of reach now.", r.still), "waiting": r.still }));
+        }
         Ok(x) => x,
         Err(e) => {
             let d = if e.starts_with(apply::CLAIM_BLOCKED) {
@@ -3268,8 +3403,15 @@ fn recover_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
     let (items, items_total) = capped(r.moved.iter().map(|(a, b)| o! { "from": path_j(a), "to": path_j(b) }).collect(), limit);
     let (left, left_total) = capped(reasons(&r.failed), limit);
     let kind = if undoing { "undo" } else { "rename" };
-    let ended = if end == apply::End::OldNames { "old_names" } else { "new_names" };
-    let summary = if r.failed.is_empty() && !r.again {
+    // Give up finishes: a rename ends with its new names, an undo with its old ones.
+    let old = if give_up { undoing } else { end == apply::End::OldNames };
+    let ended = if old { "old_names" } else { "new_names" };
+    // Items given up on are left as they are by request (listed in left, reason away): only more
+    // left than that, or a batch still open, is partial.
+    let whole = !r.again && r.failed.len() <= if give_up { r.given_up } else { 0 };
+    let summary = if give_up && whole {
+        format!("The interrupted {kind} was finished and closed, giving up on {} items out of reach: {} items moved, {} settled.", r.given_up, r.moved.len(), r.ok)
+    } else if whole {
         format!("The interrupted {kind} now has its {}: {} items moved, {} settled.", ended.replace('_', " "), r.moved.len(), r.ok)
     } else {
         let stays = if r.again { " It stays interrupted until the rest can be reached." } else { "" };
@@ -3282,7 +3424,7 @@ fn recover_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
             "kind": kind,
             "ended": ended,
             "state": state,
-            "counts": o! { "moved": r.moved.len(), "settled": r.ok, "left": r.failed.len(), "still_out_of_reach": r.still },
+            "counts": o! { "moved": r.moved.len(), "settled": r.ok, "left": r.failed.len(), "still_out_of_reach": r.still, "given_up": r.given_up },
             "items": items,
             "items_total": items_total,
             "left": left,
@@ -3291,7 +3433,7 @@ fn recover_cmd(p: &core::Parsed, env: &mut Env) -> Result<Doc, Doc> {
             "undo": if state == "done" || state == "partly_undone" { Some(id.clone()) } else { None },
         },
     };
-    if r.failed.is_empty() && !r.again {
+    if whole {
         return Ok(Doc::ok(result));
     }
     // Items out of reach (a drive away) or left alone: the batch stays interrupted while any of
@@ -3419,7 +3561,86 @@ fn history_one(j: &Journal, id: &str, limit: usize) -> Result<Doc, Doc> {
     ))
 }
 
-fn presets_cmd(env: &Env) -> Result<Doc, Doc> {
+/// The longest preset name `presets save` takes (the window's prompt has no limit; this bounds
+/// what one line can put into the window's settings).
+const PRESET_NAME_MAX: usize = 200;
+
+/// `presets`, `presets save <name> --steps ...`, `presets delete <name>`.
+fn presets_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> {
+    let bad = |s: &str, v: Option<&OsStr>| Doc::from(core::usage(&APP, None, s, v));
+    let action = p.args.first().and_then(|a| a.to_str());
+    let name = match p.args.get(1) {
+        None => None,
+        Some(n) => {
+            // As the window's prompt takes it: blanks at either end dropped, an empty name nothing.
+            let t = n.to_str().map(str::trim).filter(|t| !t.is_empty() && t.chars().count() <= PRESET_NAME_MAX && !t.chars().any(char::is_control));
+            Some(t.ok_or_else(|| bad("A preset name is 1 to 200 characters, none of them control characters.", Some(n)))?.to_string())
+        }
+    };
+    let steps = p.text("--steps");
+    match (action, name, steps) {
+        (None, None, None) => presets_list(env),
+        (Some("save"), Some(name), Some(s)) => {
+            let steps = parse_steps(&call.read_json("--steps", s, INPUT_CAP)?).map_err(|r| refusal(r, "usage"))?;
+            preset_save(env, &name, steps)
+        }
+        (Some("delete"), Some(name), None) => preset_delete(env, &name),
+        (Some("save"), _, _) => Err(bad("presets save needs a name and --steps.", None)),
+        (Some("delete"), Some(_), Some(_)) => Err(bad("presets delete takes a name only, no --steps.", None)),
+        (Some(_), _, _) => Err(bad("presets delete needs the preset's name.", None)),
+        (None, _, _) => Err(bad("--steps goes with presets save.", None)),
+    }
+}
+
+/// One write of the window's settings file (prefs.json) by a preset command: the newest file read
+/// under the lock the window's settings store takes for its own writes (`store_lock::update_locked`,
+/// `prefs::Store::locked`), the one change put on its presets, the whole written back; so neither
+/// side drops the other's change. A file that does not read as the settings is never written.
+fn prefs_update<T>(env: &Env, change: impl FnOnce(&mut Vec<crate::Preset>) -> Result<T, Doc>) -> Result<T, Doc> {
+    use crate::store_lock::Refused as R;
+    let path = env.config.join("prefs.json");
+    let at = path_j(&path);
+    crate::store_lock::update_locked::<Prefs, T, Doc>(&path, crate::store_lock::COMPANION_WAIT, PREFS_CAP, |p| change(&mut p.presets)).map_err(|e| match e {
+        R::Declined(d) => d,
+        R::Busy => Doc::fail("busy", "VibeRename's settings file (prefs.json) was being written for 5 s, so nothing was changed.".into()).also("state", "settings_busy").also("path", at),
+        R::Damaged => Doc::fail("refused", "VibeRename's settings file (prefs.json) does not read as its settings, so nothing was changed.".into()).also("state", "damaged").also("path", at),
+        other => Doc::fail("refused", "VibeRename's settings file (prefs.json) or its folder could not be written as a plain file of VibeRename's own on this PC, so nothing was changed.".into()).also("state", core::declared_state(&APP, other.word()).unwrap_or("unreadable")).also("path", at),
+    })
+}
+
+/// A preset's steps as `--steps` takes them.
+fn steps_j(steps: &[Step]) -> J {
+    J::from_own(serde_json::to_value(steps).unwrap_or_default())
+}
+
+/// `presets save`: the window's Save preset (`controller::prompt_accepted`): a preset of that name
+/// (case-blind) gets the steps and the name as typed, in its place; else the preset is added last.
+fn preset_save(env: &Env, name: &str, steps: Vec<Step>) -> Result<Doc, Doc> {
+    let new = crate::Preset { name: name.to_string(), steps };
+    let kept = new.clone();
+    let before = prefs_update(env, move |list| {
+        Ok(match list.iter().position(|x| fold(&x.name) == fold(&new.name)) {
+            Some(i) => Some(std::mem::replace(&mut list[i], new).steps),
+            None => {
+                list.push(new);
+                None
+            }
+        })
+    })?;
+    let summary = if before.is_some() { "The preset was replaced with these steps." } else { "The steps were saved as a new preset." };
+    Ok(Doc::ok(o! { "summary": summary, "preset": o! { "name": kept.name.clone(), "steps": steps_j(&kept.steps) }, "replaced": before.as_deref().map(steps_j) }))
+}
+
+/// `presets delete`: the window's Delete preset (`controller::preset_delete`), by name (case-blind).
+fn preset_delete(env: &Env, name: &str) -> Result<Doc, Doc> {
+    let gone = prefs_update(env, |list| match list.iter().position(|x| fold(&x.name) == fold(name)) {
+        Some(i) => Ok(list.remove(i)),
+        None => Err(Doc::fail("not_found", format!("There is no preset by that name ({EXE} presets lists them), so nothing was changed.")).also("value", name)),
+    })?;
+    Ok(Doc::ok(o! { "summary": "The preset was deleted.", "deleted": o! { "name": gone.name.clone(), "steps": steps_j(&gone.steps) } }))
+}
+
+fn presets_list(env: &Env) -> Result<Doc, Doc> {
     let all = presets(env)?;
     let rows: Vec<J> = all.iter().map(|p| o! { "name": p.name.clone(), "steps": J::from_own(serde_json::to_value(&p.steps).unwrap_or_default()) }).collect();
     Ok(Doc::ok(o! { "summary": format!("{} presets are saved in the window.", rows.len()), "presets": rows }))
