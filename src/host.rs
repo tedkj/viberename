@@ -19,7 +19,7 @@ pub fn paths() -> Paths {
 /// `paths` for the command line: the known folders fetched without Windows checking that they are
 /// there (`cli_guard::known_folder_unverified`). That check opens the folder, so AppData redirected
 /// to a share would be contacted with the person's sign-in before anything judged its text; the
-/// companion judges the text instead (`cli::on_this_pc`).
+/// companion judges the text instead (`cli_guard::on_this_pc`).
 pub fn paths_unverified() -> Paths {
     paths_by(&crate::cli_guard::known_folder_unverified)
 }

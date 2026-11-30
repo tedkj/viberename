@@ -912,13 +912,14 @@ fn held_claim(o: &OwnFolder, id: &str, path: &Path) -> Result<Claim, ClaimError>
 
 /// A run's log made new inside the held journal folder, by the folder's handle (`NtCreateFile`
 /// with the folder as RootDirectory: never by path, nothing followed: FILE_CREATE never opens
-/// anything that is there, a link included), for writing, shared for READING ONLY, exactly as the
-/// window's log is (`open_log`: FILE_SHARE_READ): while a run goes, its log can be read (History,
-/// `history <id>`, a recovery's look) but not written, and the window's `log_held` look still
-/// sees it held. The name is judged by the guard's own rule for a new name (`check_new_name`: no
-/// separator, no stream, no odd or device name). The guard's `create_new_at` shares nothing, so
-/// this one is the app's own (DECISIONS: a share option for `create_new_at` is on the guard's
-/// wishlist).
+/// anything that is there, a link included), for WRITING ONLY, shared for READING ONLY, exactly as
+/// the window's log is (`open_log`: FILE_SHARE_READ): while a run goes, its log can be read
+/// (History, `history <id>`, a recovery's look, a person's `Get-Content` or editor) but not
+/// written, and the window's `log_held` look still sees it held. The name is judged by the caller
+/// (`held_log`: `check_new_name`). The app's own, a kit wish: the guard's `create_shared_at` also
+/// asks for DELETE and read-attributes access, so a reader that does not share deleting (most
+/// readers but Rust's std and the guard) is refused while a run holds the log (measured in the
+/// 2026-11-30 review); a `create_shared_at` without DELETE access would replace this.
 fn create_log_at(folder: &guard::Held, name: &OsStr) -> Result<std::fs::File, AtError> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -927,7 +928,6 @@ fn create_log_at(folder: &guard::Held, name: &OsStr) -> Result<std::fs::File, At
     use windows_sys::Win32::Foundation::{GENERIC_WRITE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING};
     use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, SYNCHRONIZE};
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-    guard::check_new_name(name).map_err(|_| AtError::Name)?;
     let units: Vec<u16> = name.encode_wide().collect();
     let bytes = (units.len() * 2) as u16;
     let us = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: units.as_ptr() as *mut u16 };
@@ -955,11 +955,14 @@ fn create_log_at(folder: &guard::Held, name: &OsStr) -> Result<std::fs::File, At
 }
 
 /// `Journal::open_log` through a held folder: the old log deleted by the folder's handle (a link
-/// there refused), the new one made new by it (`create_log_at`: never replacing, shared for reading
-/// as the window's log is), asked again a few times while another process has the old one open
-/// this instant.
+/// there refused), the new one made new by it (`create_log_at`: never replacing, written only,
+/// shared for reading as the window's log is), asked again a few times while another process has
+/// the old one open this instant. The name is judged first, before anything of that name is
+/// deleted, by the guard's own rule for a new name (`check_new_name`: no separator, stream, odd,
+/// device or shell-file name).
 fn held_log(o: &OwnFolder, id: &str) -> std::io::Result<Log> {
     let name = std::ffi::OsString::from(format!("{id}.log"));
+    guard::check_new_name(&name).map_err(|_| at_io(AtError::Name))?;
     let mut tries = 0;
     loop {
         let made = match guard::delete_at(o.held(), &name) {

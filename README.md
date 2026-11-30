@@ -52,8 +52,10 @@ A share works as in the window's folder field: `plan "\\nas\photos"` opens it, a
 `undo` and `recover` of that plan take `--share \\nas\photos` to say so again (not needed for a
 server with a drive letter mapped to it). A plan or journal file never makes a server known by
 itself. With a roaming or redirected profile, only what needs the folder kept on the server is
-refused (`profile_off_pc`): the presets when the settings are there, everything but the presets
-when the local data is.
+refused (`profile_off_pc`): the presets when the settings are there (`plan`, `apply`, `undo` and
+`recover` then do without the window's last folder and say `"settings": "not_read"`, a refusal
+too), everything
+but the presets when the local data is.
 
 ```
 > VibeRename-cli.exe plan "C:\Photos\Trip" --steps "[{\"kind\":\"replace\",\"find\":\"IMG_\",\"with\":\"Trip-\"}]" --filter "*.jpg"

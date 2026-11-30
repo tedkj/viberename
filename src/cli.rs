@@ -32,7 +32,7 @@
 use crate::apply::{self, Journal, Mover};
 use crate::fsx::RenameError;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use crate::cli_core::{self as core, J};
+use crate::cli_core::{self as core, J, PROFILE_OFF_PC};
 use crate::cli_guard::{self as guard, AtError, Checked, OwnFolder, Places, Probe, Protected, ReadRefusal, Refusal as PathRefusal, WalkRefusal};
 use crate::cli_runs as runs;
 use std::sync::Mutex;
@@ -253,7 +253,7 @@ pub const STATES: &[&str] = &[
     "pending",
     "bad_body",
     "relative_place",
-    // VibeRename's own folders are not on this PC (a profile kept on a server)
+    // VibeRename's own folders are not on this PC (a profile kept on a server): core's word
     PROFILE_OFF_PC,
     // presets save / delete: the window's settings file held by another writer for the whole wait
     "settings_busy",
@@ -290,7 +290,7 @@ pub static APP: core::App = core::App {
         "Times are local, with their offset (RFC 3339). Sizes are in bytes.",
         "This exe never opens a window, never asks for administrator rights and never goes online. Of the window's settings (prefs.json) it changes only the presets, with presets save and presets delete, under the lock the window's own settings store takes.",
         "A share is opened only on a server the person uses: one with a drive letter mapped to it, the window's last folder, or one this command line names itself (plan's paths, --share). A plan or batch file never makes a server known. Links on a share are the server's to follow, as in the window.",
-        "VibeRename's own folders are named without Windows checking them, and one kept on a server (a roaming or redirected profile) is never opened: a command that needs it is refused (error.state profile_off_pc): with the settings folder there, presets and plan --preset (and the window's last folder is not remembered); with the local data folder there, everything but help, version and presets. An output inside such a folder is refused (own_folder) by its text alone.",
+        "VibeRename's own folders are named without Windows checking them, and one kept on a server (a roaming or redirected profile) is never opened: a command that needs it is refused (error.state profile_off_pc): with the settings folder there, presets and plan --preset, while the window's last folder is not remembered and plan, apply, undo and recover say so in their result (settings: \"not_read\"); with the local data folder there, everything but help, version and presets. An output inside such a folder is refused (own_folder) by its text alone.",
     ],
     on_panic: Some(panic_marks_run),
     on_refused: Some(copy_refused),
@@ -320,7 +320,7 @@ const PLAN: core::Cmd = core::Cmd {
         r#"plan C:\Photos\Trip --steps @steps.json --exclude C:\Photos\Trip\IMG_0001.jpg --exclude C:\Photos\Trip\IMG_0002.jpg"#,
         r#"plan C:\Docs\a.txt C:\Docs\b.txt --preset "Clean names" --out plan.json"#,
     ],
-    result: "summary, then plan { id, file, folder, counts { rename, unchanged, left_out, conflict, invalid }, ready, show, items [ { from, to, status, flag, note } ], items_total, unreadable [ paths ], unreadable_total, more }. from and to are full paths (to: where the item will be once the plan is applied); note says why. ready is true when something gets renamed and nothing is in conflict or invalid: when the window's Rename button would be on. Only a ready plan can be applied. file is the saved plan, for a person to look at. unreadable: paths given or subfolders that could not be read. A photo's date taken is read from the file itself, never through a link (flag link: its modified date stood in). Folders: on this PC's own disks each folder is walked step by step and never through a link (a junction onto a local drive or a volume mounted in a folder is followed to its target and walked there); a folder on a server the person already uses (a share, or a drive letter mapped to it) passes by the path rule and a probe that it is a folder on that same server, and links on the share are followed by the server, as always. A folder that cannot pass refuses the plan (error.state, error.path).",
+    result: "summary, then plan { id, file, folder, counts { rename, unchanged, left_out, conflict, invalid }, ready, show, items [ { from, to, status, flag, note } ], items_total, unreadable [ paths ], unreadable_total, more }. from and to are full paths (to: where the item will be once the plan is applied); note says why. ready is true when something gets renamed and nothing is in conflict or invalid: when the window's Rename button would be on. Only a ready plan can be applied. file is the saved plan, for a person to look at. unreadable: paths given or subfolders that could not be read. A photo's date taken is read from the file itself, never through a link (flag link: its modified date stood in). Folders: on this PC's own disks each folder is walked step by step and never through a link (a junction onto a local drive or a volume mounted in a folder is followed to its target and walked there); a folder on a server the person already uses (a share, or a drive letter mapped to it) passes by the path rule and a probe that it is a folder on that same server, and links on the share are followed by the server, as always. A folder that cannot pass refuses the plan (error.state, error.path). With VibeRename's settings folder not on this PC the result also holds settings: \"not_read\" (beside a refusal too, with its own summary): the window's last folder was not taken as a server you use.",
     values: &[("status", &["rename", "unchanged", "conflict", "invalid"]), ("flag", &["no_exif", "online_only", "link", "left_out"])],
     one_of: &[&["--steps", "--preset"]],
     ..core::Cmd::EMPTY
@@ -332,7 +332,7 @@ const APPLY: core::Cmd = core::Cmd {
     args: &[core::Arg { name: "plan id", ty: core::Type::Text("plan id"), required: true, many: false, meaning: "The id plan printed (digits and a dash). Plans are read from VibeRename's own plans folder only (a path is refused), and only while they are at most 30 days old." }],
     options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many rows in items (failed rows first); items_total and more say what was cut. Under start, at most 200."), SHARE],
     examples: &["apply 001795410101797-63196", r"apply 001795410101797-63196 --share \\nas\photos"],
-    result: "summary, then applied { plan, undo, counts { renamed, failed }, items [ { from, to, result, reason, note } ], items_total, more }: as the run itself reports it, failed rows listed first (reason a code, note the engine's words); undo is the batch id for undo. A plan counts as applied from the moment its run starts: one whose batch is rolled back later (by recover or by the window) is not applied again, and one whose apply was killed before its first rename is used up too, with nothing renamed (make a new plan). error.code partial (exit 1, result kept): some items renamed and some not, or all renamed but the journal not finished (error.state interrupted, error.items [ { batch, folder, time } ]: recover settles it). Refused with error.code changed and error.items [ { path, why } ], nothing renamed, when any item is no longer what the plan saw, a new name is taken now, or a planned folder is gone or is not the folder the plan was made in. The plan file is not taken as written: apply works the plan out again from its saved source, view, steps and left-out rows, as plan did, and every saved row (folder, old and new name, status, file id, size and time) and folder must equal the result (else changed, nothing renamed, the plan still unused); ready is computed then, never read; a plan file whose steps do not read or whose rows or folders lack the file ids this drive keeps is refused (error.state damaged). While it renames, the planned folders are held (none of them, nor a folder above one, can be renamed or swapped meanwhile), and each item is opened inside its held folder as itself and renamed by that handle only when it is still the very file the plan saw (its file id; its size and time where the drive keeps no ids): anything else at its name, a link among them, is left alone (result failed, reason changed), and an item whose folder below a renamed folder is not reached as itself is left alone (reason folder_changed). Every planned folder is reached again right before renaming, as plan reaches it (local folders walked step by step and never through a link but a junction onto a local drive or mounted volume; folders on a server the person uses by the path rule and a probe, links on the share followed by the server): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing renamed. Refused (error.state): not_ready; done (applied already, its batch in detail); interrupted (this plan's apply, or another batch over the same items, was cut short: error.items [ { batch, folder, time } ], see recover; an interrupted batch elsewhere does not block); own_folder. busy (error.state running) while another apply of the same plan, or another VibeRename over the same items, runs, or when another apply over the same folders started at the same moment and its batch is the earlier one (error.items names it; nothing renamed, and the plan stays applicable). An apply in which no item could be renamed leaves no batch, and its plan stays applicable.",
+    result: "summary, then applied { plan, undo, counts { renamed, failed }, items [ { from, to, result, reason, note } ], items_total, more }: as the run itself reports it, failed rows listed first (reason a code, note the engine's words); undo is the batch id for undo. A plan counts as applied from the moment its run starts: one whose batch is rolled back later (by recover or by the window) is not applied again, and one whose apply was killed before its first rename is used up too, with nothing renamed (make a new plan). error.code partial (exit 1, result kept): some items renamed and some not, or all renamed but the journal not finished (error.state interrupted, error.items [ { batch, folder, time } ]: recover settles it). Refused with error.code changed and error.items [ { path, why } ], nothing renamed, when any item is no longer what the plan saw, a new name is taken now, or a planned folder is gone or is not the folder the plan was made in. The plan file is not taken as written: apply works the plan out again from its saved source, view, steps and left-out rows, as plan did, and every saved row (folder, old and new name, status, file id, size and time) and folder must equal the result (else changed, nothing renamed, the plan still unused); ready is computed then, never read; a plan file whose steps do not read or whose rows or folders lack the file ids this drive keeps is refused (error.state damaged). While it renames, the planned folders are held (none of them, nor a folder above one, can be renamed or swapped meanwhile), and each item is opened inside its held folder as itself and renamed by that handle only when it is still the very file the plan saw (its file id; its size and time where the drive keeps no ids): anything else at its name, a link among them, is left alone (result failed, reason changed), and an item whose folder below a renamed folder is not reached as itself is left alone (reason folder_changed). Every planned folder is reached again right before renaming, as plan reaches it (local folders walked step by step and never through a link but a junction onto a local drive or mounted volume; folders on a server the person uses by the path rule and a probe, links on the share followed by the server): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing renamed. Refused (error.state): not_ready; done (applied already, its batch in detail); interrupted (this plan's apply, or another batch over the same items, was cut short: error.items [ { batch, folder, time } ], see recover; an interrupted batch elsewhere does not block); own_folder. busy (error.state running) while another apply of the same plan, or another VibeRename over the same items, runs, or when another apply over the same folders started at the same moment and its batch is the earlier one (error.items names it; nothing renamed, and the plan stays applicable). An apply in which no item could be renamed leaves no batch, and its plan stays applicable. With VibeRename's settings folder not on this PC the result also holds settings: \"not_read\" (beside a refusal too, with its own summary): the window's last folder was not taken as a server you use.",
     values: &[("result", &["renamed", "failed"]), ("reason", &["in_use", "denied", "taken", "gone", "changed", "folder_changed", "write_protected", "name_refused", "too_long", "journal", "put_back", "stranded", "failed"])],
     startable: true,
     ends: true,
@@ -345,7 +345,7 @@ const UNDO: core::Cmd = core::Cmd {
     args: &[core::Arg { name: "batch id", ty: core::Type::Text("batch id"), required: true, many: false, meaning: "The batch to undo, always given: apply prints it, history lists them. undo never picks a batch by itself (the newest may be a rename made in the window)." }],
     options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many entries in each of items, left_alone and failed; the _total keys and more say what was cut."), SHARE],
     examples: &["undo 001795410101846-17420-000"],
-    result: "summary, then undo { id, undone, items [ { from, to } ], items_total, left_alone [ { path, reason, detail } ], left_alone_total, failed [ { path, reason, detail } ], failed_total, still_to_undo, more }. reason is a code, detail the engine's words. still_to_undo counts items that could not be looked at (a drive away): a later undo takes them. error.code partial when some items were undone and some not; changed or io when none was. Refused with error.state: interrupted (this batch was cut short: see recover), interrupted_newer, newer_batch (undo the newer one first), undone, nothing_left, given_up, away, other_volume, folder_changed, blocked; busy (running) while another VibeRename runs it. Every folder of the batch is reached first, as plan reaches folders (local ones walked step by step and never through a link but a junction onto a local drive or mounted volume; ones on a server the person uses by the path rule and a probe, links on the share followed by the server; a server the batch file names is never taken as one the person uses, and every folder's text is judged before any is reached): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing undone. A batch file that is not one VibeRename wrote (it does not read, or it lacks the file ids VibeRename records on a drive that keeps them) is refused (error.state damaged). The batch's folders are held while it runs, and each item is opened inside its held folder as itself and renamed back by that handle only when it is the very file the batch renamed (its file id where the drive keeps ids): anything else at its name is left alone (reason changed). busy only when another VibeRename holds the batch's claim.",
+    result: "summary, then undo { id, undone, items [ { from, to } ], items_total, left_alone [ { path, reason, detail } ], left_alone_total, failed [ { path, reason, detail } ], failed_total, still_to_undo, more }. reason is a code, detail the engine's words. still_to_undo counts items that could not be looked at (a drive away): a later undo takes them. error.code partial when some items were undone and some not; changed or io when none was. Refused with error.state: interrupted (this batch was cut short: see recover), interrupted_newer, newer_batch (undo the newer one first), undone, nothing_left, given_up, away, other_volume, folder_changed, blocked; busy (running) while another VibeRename runs it. Every folder of the batch is reached first, as plan reaches folders (local ones walked step by step and never through a link but a junction onto a local drive or mounted volume; ones on a server the person uses by the path rule and a probe, links on the share followed by the server; a server the batch file names is never taken as one the person uses, and every folder's text is judged before any is reached): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing undone. A batch file that is not one VibeRename wrote (it does not read, or it lacks the file ids VibeRename records on a drive that keeps them) is refused (error.state damaged). The batch's folders are held while it runs, and each item is opened inside its held folder as itself and renamed back by that handle only when it is the very file the batch renamed (its file id where the drive keeps ids): anything else at its name is left alone (reason changed). busy only when another VibeRename holds the batch's claim. With VibeRename's settings folder not on this PC the result also holds settings: \"not_read\" (beside a refusal too, with its own summary): the window's last folder was not taken as a server you use.",
     values: &[("reason", &["renamed_since", "replaced", "changed", "away", "other_volume", "folder_changed", "folder_left", "ambiguous", "not_found", "unknown", "failed"])],
     ..core::Cmd::EMPTY
 };
@@ -362,7 +362,7 @@ const RECOVER: core::Cmd = core::Cmd {
         SHARE,
     ],
     examples: &["recover 001795410101846-17420-000 --old-names", "recover 001795410101846-17420-000 --give-up"],
-    result: "summary, then recovered { batch, kind (rename or undo: what was cut short), ended (old_names or new_names), state, counts { moved, settled, left, still_out_of_reach, given_up }, items [ { from, to } ], items_total, left [ { path, reason, detail } ], left_total, more, undo (the batch id when it can be undone) }. With --give-up, ended is the finish (new_names for a rename, old_names for an undo) and given_up counts the items given up on (listed in left, reason away; partial only when more are left); error.code changed (error.state waiting_grew, result { summary, waiting }) when more are out of reach than the batch said, nothing done. state closed: rolled back completely and gone from the journal; interrupted: items out of reach keep it open. Every item is found by its file id first; items out of reach (a drive away) or that cannot be told apart are left as they are, and then error.code is partial (exit 1, result kept) and the batch stays interrupted: run recover again once they are back. recover changes no plan: the plan whose apply made the batch counts as applied already (see apply). busy (error.state running) while another VibeRename runs or recovers it; refused (error.state done, undone, ...) when it was not interrupted, or (claim_blocked, error.path) when a folder or read-only file VibeRename did not make is where the batch's claim file goes and could not be cleared. Every folder of the batch is reached first, as undo reaches them; one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing changed; a batch file VibeRename did not write is refused (error.state damaged), and each item is moved by handle inside its held folder only when it is the very file the batch renamed (reason changed otherwise), as undo moves them. A link where the batch's claim file goes is refused (error.state link, error.path).",
+    result: "summary, then recovered { batch, kind (rename or undo: what was cut short), ended (old_names or new_names), state, counts { moved, settled, left, still_out_of_reach, given_up }, items [ { from, to } ], items_total, left [ { path, reason, detail } ], left_total, more, undo (the batch id when it can be undone) }. With --give-up, ended is the finish (new_names for a rename, old_names for an undo) and given_up counts the items given up on (listed in left, reason away; partial only when more are left); error.code changed (error.state waiting_grew, result { summary, waiting }) when more are out of reach than the batch said, nothing done. state closed: rolled back completely and gone from the journal; interrupted: items out of reach keep it open. Every item is found by its file id first; items out of reach (a drive away) or that cannot be told apart are left as they are, and then error.code is partial (exit 1, result kept) and the batch stays interrupted: run recover again once they are back. recover changes no plan: the plan whose apply made the batch counts as applied already (see apply). busy (error.state running) while another VibeRename runs or recovers it; refused (error.state done, undone, ...) when it was not interrupted, or (claim_blocked, error.path) when a folder or read-only file VibeRename did not make is where the batch's claim file goes and could not be cleared. Every folder of the batch is reached first, as undo reaches them; one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing changed; a batch file VibeRename did not write is refused (error.state damaged), and each item is moved by handle inside its held folder only when it is the very file the batch renamed (reason changed otherwise), as undo moves them. A link where the batch's claim file goes is refused (error.state link, error.path). With VibeRename's settings folder not on this PC the result also holds settings: \"not_read\" (beside a refusal too, with its own summary): the window's last folder was not taken as a server you use.",
     values: &[("state", &["closed", "done", "partly_undone", "undone", "interrupted"]), ("kind", &["rename", "undo"])],
     one_of: &[&["--old-names", "--new-names", "--give-up"]],
     ..core::Cmd::EMPTY
@@ -455,8 +455,8 @@ fn steps_topic() -> J {
 }
 
 /// The panic hook's last step (`App.on_panic`): a background apply's run file says failed, never
-/// running for ever (`cli_runs::panic_mark` waits at most 2 s for a save under way, and lets no
-/// save follow).
+/// running for ever (`cli_runs::panic_mark` is bounded at about 1.5 s: at most a second waiting
+/// for a save under way, then its two writes; it lets no save follow).
 fn panic_marks_run(_at: Option<&str>) {
     if runs::live().is_some()
         && let Some(doc) = PANIC_DOC.lock().ok().and_then(|g| g.clone())
@@ -538,21 +538,51 @@ pub fn execute(args: &[OsString], env: &mut Env) -> (String, i32) {
     let probe = env.probe;
     let elevated = guard::elevation();
     // The own folders off this PC (a profile kept on a server) are never opened: left out of the
-    // protected list (which opens what it holds), an output inside one refused by its text, and a
+    // protected list (which opens what it holds; the system folders too unless the token clearly
+    // is not elevated), an output inside one refused by its text (core's `off_pc_refusal`), and a
     // command that needs one refused (`profile_off_pc`, `needs_off_pc`).
-    let (here, off_pc): (Vec<PathBuf>, Vec<PathBuf>) = [env.config.clone(), env.local_data.clone()].into_iter().partition(|p| on_this_pc(p));
+    let (protected, off_pc) = guard::protected_on_pc(&[env.config.clone(), env.local_data.clone()], elevated != Some(false));
     let config_off = off_pc.contains(&env.config);
     let local_off = off_pc.contains(&env.local_data);
     // The servers a share path may name on this line: the person's (a mapped drive letter; the
     // window's last folder, unless the settings folder is off this PC) and those the caller typed
     // (plan's paths, --share): never one read from a plan, batch or other file.
     let places = CallPlaces { inner: env.places, remembered: !config_off, typed: core::parse(&APP, args).map(|p| typed_servers(&p)).unwrap_or_default() };
-    if let Some(refused) = off_pc_refusal(args, &places, elevated, &off_pc, &dos_target) {
+    let world = core::World { places: &places, probe, write: &guard::write_output, protected, elevated, cwd: cwd() };
+    if let Some(refused) = core::off_pc_refusal(&APP, args, &world, &off_pc) {
         return refused;
     }
-    let world = core::World { places: &places, probe, write: &guard::write_output, protected: Protected::for_this_process(here), elevated, cwd: cwd() };
     let mut call_env = Env { config: env.config.clone(), local_data: env.local_data.clone(), hook: &mut *env.hook, places: &places, probe, spawn: env.spawn, alive: env.alive, halt: env.halt };
-    core::execute(&APP, args, &world, prepare, |(), call| if needs_off_pc(call.parsed(), config_off, local_off) { core::Outcome::fail(profile_off_pc()) } else { body(call, &mut call_env) })
+    core::execute(&APP, args, &world, prepare, |(), call| {
+        if needs_off_pc(call.parsed(), config_off, local_off) {
+            return core::Outcome::fail(profile_off_pc());
+        }
+        let mut out = body(call, &mut call_env);
+        // WISHLIST SOFTEN: a command that did its job without the window's settings says so; one
+        // that was refused says so too (the refusal it explains best: a folder on a server known
+        // only from the window's last folder, `unknown_server`), in a result beside the error. A
+        // wrong line (usage) keeps no result.
+        if config_off && settings_unread(call.parsed()) {
+            match out.result.as_mut() {
+                Some(r) => r.set("settings", "not_read"),
+                None if out.error.as_ref().is_some_and(|e| e.code != "usage") => out.result = Some(J::result(SETTINGS_NOT_READ, vec![("settings", J::from("not_read"))])),
+                None => {}
+            }
+        }
+        out
+    })
+}
+
+/// The summary of the result beside a refusal when the settings were not read (`settings_unread`).
+const SETTINGS_NOT_READ: &str = "VibeRename's settings folder is not on this PC, so the window's settings were not read and its last folder's server was not taken as one you use.";
+
+/// Whether the command, run with the settings folder off this PC, did without something it reads
+/// from the window's settings when they are on this PC: plan, apply, undo and recover take the
+/// window's last folder's server as one the person uses (prefs.json `folder`). Their own answers,
+/// a refusal's too, then say `settings: "not_read"`; a background apply's run file and `start`'s
+/// answer keep their shape (status rebuilds them field by field).
+fn settings_unread(p: &core::Parsed) -> bool {
+    p.started_by().is_none() && matches!(p.name(), "plan" | "apply" | "undo" | "recover")
 }
 
 /// Whether the command needs one of VibeRename's own folders that is off this PC: the settings
@@ -630,7 +660,7 @@ fn shares_ok(p: &core::Parsed, places: &dyn Places) -> Result<(), Doc> {
 /// one document printed to stdout); the exit code: 0 done, 1 not done, 2 the line was wrong.
 pub fn run(args: &[OsString], env: &mut Env) -> i32 {
     // The hooks write into the runs folder: only one on this PC is handed to them.
-    if on_this_pc(&env.local_data) {
+    if guard::on_this_pc(&env.local_data) {
         let _ = LOCAL_DATA.set(env.local_data.clone());
     }
     core::run(&APP, || (), |_| execute(args, env))
@@ -641,136 +671,13 @@ pub fn run(args: &[OsString], env: &mut Env) -> i32 {
 // The exe names the app's folders without Windows checking that they are there
 // (`host::paths_unverified`): that check opens the folder, so AppData redirected to a share (HKCU
 // `User Shell Folders`, no administrator needed) would be contacted with the person's sign-in
-// before any rule here saw its text. The text is judged here instead (`on_this_pc`).
-
-/// The state of a command refused because VibeRename's own folders are not on this PC.
-pub const PROFILE_OFF_PC: &str = "profile_off_pc";
-
-/// No server known and none connected: an own folder on a share is never taken as known here.
-struct NoServers;
-
-impl Places for NoServers {
-    fn remembered(&self) -> Vec<String> {
-        Vec::new()
-    }
-    fn connected(&self) -> Vec<String> {
-        Vec::new()
-    }
-}
-
-/// Whether one of the app's own folders is on this PC, told from its text and Windows' own tables
-/// (nothing on a server is opened): it passes the path rule with no server known, and the guard's
-/// walk judges every step local (a junction by its target). A drive letter mapped to a share, a
-/// junction onto a share, a symbolic link, an odd name, a placeholder or Windows' own error count
-/// as not on this PC; a folder that is not there yet counts as on it (its text is local).
-pub fn on_this_pc(p: &Path) -> bool {
-    let Ok(c) = guard::check_path(p, Path::new(""), &NoServers) else { return false };
-    matches!(guard::walk(&c, guard::WalkRules { junctions: true, ..guard::WalkRules::default() }), Ok(_) | Err(WalkRefusal::Missing { .. }))
-}
+// before any rule here saw its text. The text is judged instead, by the family's shared block
+// (`cli_guard::on_this_pc`, `protected_on_pc`, `split_on_pc`, `inside_by_share`; core's
+// `PROFILE_OFF_PC` and `off_pc_refusal`), which this file carried a copy of until 2026-11-30.
 
 /// The refusal of a command that needs VibeRename's own folders when they are not on this PC.
 fn profile_off_pc() -> core::Failure {
     core::Failure::refused("VibeRename's own folders are on another computer (this user's profile is kept on a server), so they were not opened and nothing was done.", PROFILE_OFF_PC)
-}
-
-/// What Windows' drive table says a drive letter is (`QueryDosDeviceW` on `X:`: this logon
-/// session's table, read locally; nothing is opened or contacted): its first target, as units.
-fn dos_target(letter: u16) -> Option<Vec<u16>> {
-    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-    let name = [letter, u16::from(b':'), 0];
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: a NUL-ended device name and a buffer of the length given.
-    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(n);
-    buf.truncate(end);
-    Some(buf)
-}
-
-/// A path's text for comparing with a folder off this PC, nothing opened: absolute and verbatim
-/// (`cli_guard::verbatim`, text), the verbatim prefix taken off (`\\?\UNC\srv` is `\\srv`), a drive
-/// letter that `table` maps to a share written as that share (the redirector's `\;Z:…\srv\share`,
-/// `\??\UNC\srv\share` for a `subst` onto one) and a `subst` onto a local path followed (at most
-/// four times), then lower case with no trailing separator.
-fn share_key(p: &Path, table: &dyn Fn(u16) -> Option<Vec<u16>>) -> String {
-    use std::os::windows::ffi::OsStrExt;
-    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    let starts = |v: &[u16], pre: &str| v.len() >= pre.len() && String::from_utf16_lossy(&v[..pre.encode_utf16().count()]).eq_ignore_ascii_case(pre);
-    let mut v: Vec<u16> = guard::verbatim(p, Path::new("")).as_os_str().encode_wide().collect();
-    for _ in 0..4 {
-        if starts(&v, r"\\?\UNC\") {
-            v = [w(r"\\"), v[8..].to_vec()].concat();
-        } else if starts(&v, r"\\?\") {
-            v = v[4..].to_vec();
-        }
-        let letter = v.len() >= 2 && v[1] == u16::from(b':') && v[0] < 128 && (v[0] as u8).is_ascii_alphabetic();
-        let Some(target) = letter.then(|| table(v[0])).flatten() else { break };
-        let rest = v[2..].to_vec();
-        if starts(&target, r"\??\UNC\") {
-            v = [w(r"\\"), target[8..].to_vec(), rest].concat();
-            break;
-        }
-        if starts(&target, r"\??\") {
-            v = [target[4..].to_vec(), rest].concat();
-            continue;
-        }
-        // A redirector's name for the drive: the share follows its `\;X:<id>` part.
-        let t = String::from_utf16_lossy(&target);
-        if let Some(at) = t.rfind(r"\;").and_then(|i| t[i + 2..].find('\\').map(|j| i + 2 + j + 1)) {
-            v = [w(r"\\"), w(&t[at..]), rest].concat();
-        }
-        break;
-    }
-    String::from_utf16_lossy(&v).to_lowercase().trim_end_matches('\\').to_string()
-}
-
-/// `path` is one of `folders` or inside one, by text only (`share_key`, whole parts).
-fn inside_by_share(path: &Path, folders: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> bool {
-    let k = share_key(path, table);
-    folders.iter().map(|f| share_key(f, table)).any(|f| !f.is_empty() && (k == f || k.strip_prefix(&f).is_some_and(|r| r.starts_with('\\'))))
-}
-
-/// The output files a line names, as core checks them: `--out`, then the command's own output
-/// options and positionals, each with the endings it takes.
-fn output_texts<'a>(p: &'a core::Parsed) -> Vec<(&'static str, &'static [&'static str], &'a OsStr)> {
-    let mut v: Vec<(&'static str, &'static [&'static str], &'a OsStr)> = Vec::new();
-    let opts = || p.command.options.iter().chain(p.via.map_or(&[][..], |w| w.options));
-    if p.via.is_none() && !p.command.hidden && !opts().any(|o| o.name == "--out")
-        && let Some(t) = p.text("--out")
-    {
-        v.push(("--out", &[".json"], t));
-    }
-    for o in opts() {
-        if let core::Type::File(allowed) = o.ty
-            && let Some(t) = p.text(o.name)
-        {
-            v.push((o.name, allowed, t));
-        }
-    }
-    for (a, t) in p.command.args.iter().zip(&p.args) {
-        if let core::Type::File(allowed) = a.ty {
-            v.push((a.name, allowed, t.as_os_str()));
-        }
-    }
-    v
-}
-
-/// The refusal of an output file inside an own folder that is not on this PC (`off_pc`), by its
-/// text alone (`inside_by_share`: case-blind, whole parts, a mapped drive letter through its share
-/// from the drive table), in core's shape (`own_folder`), before core runs the line: nothing is
-/// opened there and nothing is written, so the window's files can never be replaced through a
-/// share's spelling. None: core judges the line as always.
-fn off_pc_refusal(args: &[OsString], places: &dyn Places, elevated: Option<bool>, off_pc: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> Option<(String, i32)> {
-    if off_pc.is_empty() {
-        return None;
-    }
-    let p = core::parse(&APP, args).ok()?;
-    let cwd = cwd();
-    let (option, allowed, v) = output_texts(&p).into_iter().find(|(_, _, v)| guard::check_path(Path::new(v), &cwd, places).is_ok_and(|c| inside_by_share(c.as_path(), off_pc, table)))?;
-    let f = core::file_refusal(&APP, option, allowed, Path::new(v), PathRefusal::OwnFolder);
-    Some((core::render::<()>(&APP, elevated, Some(p.name()), None, Some(&f)), 1))
 }
 
 /// `--limit` as given or as the table defaults it; `default` where the table gives none
@@ -791,13 +698,13 @@ fn limit(p: &core::Parsed, default: usize) -> usize {
 /// The app's own folders (`config`, `local_data`) that are on this PC: the ones the file system
 /// is asked about (`cli_guard::inside`, `contains` and `Protected` open them).
 fn own(env: &Env) -> Vec<PathBuf> {
-    [env.config.clone(), env.local_data.clone()].into_iter().filter(|p| on_this_pc(p)).collect()
+    guard::split_on_pc(&[env.config.clone(), env.local_data.clone()]).0
 }
 
 /// The app's own folders kept off this PC (a profile on a server): never opened, so judged by
 /// their text alone (`cli_guard::inside_by_text`).
 fn own_off_pc(env: &Env) -> Vec<PathBuf> {
-    [env.config.clone(), env.local_data.clone()].into_iter().filter(|p| !on_this_pc(p)).collect()
+    guard::split_on_pc(&[env.config.clone(), env.local_data.clone()]).1
 }
 
 /// A checked path as the engine, the window and the documents keep paths (`C:\x`,

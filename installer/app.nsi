@@ -7,8 +7,12 @@
 ; Interactive: folder (inside the user's own profile only), install, finish (with "Run VibeRename").
 ; /S /RUN    silent (an updater), then VibeRename starts again.
 ; The new exes are unpacked next to the old ones first and swapped in only once both are complete,
-; both or neither, so a failed or interrupted install leaves the old version working; with /RUN it
-; is started again even then, so an update never leaves the user without the app.
+; both or neither: a step of the swap that fails puts back what was there (on a first install:
+; takes out what was placed) and says "unchanged" only when every put-back step worked; otherwise
+; it says the install is incomplete. An install killed between two renames, or a put-back that
+; cannot finish, can leave it incomplete: installing again puts it right. With /RUN whichever
+; VibeRename is then in place is started again, so an update never leaves the user without the app
+; when one is there.
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -154,16 +158,21 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-; Undoes a swap that did not complete (CLI round 3, A5): the new window exe out again if it was
-; placed ($R2), and each old exe back from where it stepped aside ($R5: the window's, from $R9;
-; $R4: the command line's, from $R7). Every step is checked: $R6 is 1 afterwards when one did not
-; work, and the install is then incomplete; 0 means everything is as it was before the install.
+; Undoes a swap that did not complete (CLI round 3, A5): the new window exe, if it was placed
+; ($R2: the command line's new exe moves in last, so it never needs taking out), moves back to its
+; .new name (Fail then deletes the .new files), and each old exe goes back from where it stepped
+; aside ($R5: the window's, from $R9; $R4: the command line's, from $R7). Each step is as
+; patient as the swap's own (RenameRetry: an antivirus scan holding the fresh file for a moment
+; must not leave a new VibeRename.exe beside an old VibeRename-cli.exe). Every step is checked: $R6
+; is 1 afterwards when one did not work, and the install is then incomplete; 0 means the exes are
+; exactly the ones there before the install (on a first install: none).
 Function Rollback
   StrCpy $R6 0
   ${If} $R2 == 1
-    ; A file this install just put there: nothing runs it yet.
-    Delete "$INSTDIR\${NAME}.exe"
-    ${If} ${FileExists} "$INSTDIR\${NAME}.exe"
+    StrCpy $0 "$INSTDIR\${NAME}.exe"
+    StrCpy $1 "$INSTDIR\${NAME}.exe.new"
+    Call RenameRetry
+    ${If} ${Errors}
       StrCpy $R6 1
     ${EndIf}
   ${EndIf}
@@ -286,14 +295,16 @@ SectionEnd
 ; The uninstaller's act on the exes (CLI round 4, A10): each one there is opened for writing and
 ; deleting with no sharing (a running exe refuses that with a sharing violation, error 32, and a
 ; held handle keeps anyone from starting it meanwhile); then each is marked for deletion on its
-; handle, and the handles are closed, which removes them. REG holds the handle (0: not there or
-; not opened); $R6 the first problem, which stops everything before anything is removed.
+; handle, and the handles are closed, which removes them. The name itself is opened, never what a
+; link there points at (FILE_FLAG_OPEN_REPARSE_POINT, 0x00200000), so a delete mark can only land
+; on a file in $INSTDIR. REG holds the handle (0: not there or not opened); $R6 the first problem,
+; which stops everything before anything is removed.
 !macro Take FILE REG MSG
   StrCpy ${REG} 0
   ${If} $R6 == ""
   ${AndIf} ${FileExists} "${FILE}"
     StrCpy $9 "${FILE}"
-    System::Call 'kernel32::CreateFileW(w r9, i 0x40010000, i 0, p 0, i 3, i 0x80, p 0) p.r7 ?e'
+    System::Call 'kernel32::CreateFileW(w r9, i 0x40010000, i 0, p 0, i 3, i 0x00200000, p 0) p.r7 ?e'
     Pop $8
     ${If} $7 == -1
       ${If} $8 == 32
