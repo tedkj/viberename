@@ -332,7 +332,7 @@ const APPLY: core::Cmd = core::Cmd {
     args: &[core::Arg { name: "plan id", ty: core::Type::Text("plan id"), required: true, many: false, meaning: "The id plan printed (digits and a dash). Plans are read from VibeRename's own plans folder only (a path is refused), and only while they are at most 30 days old." }],
     options: &[core::limit(0, LIMIT_MAX, ITEMS_LIMIT as u64, "At most this many rows in items (failed rows first); items_total and more say what was cut. Under start, at most 200."), SHARE],
     examples: &["apply 001795410101797-63196", r"apply 001795410101797-63196 --share \\nas\photos"],
-    result: "summary, then applied { plan, undo, counts { renamed, failed }, items [ { from, to, result, reason, note } ], items_total, more }: as the run itself reports it, failed rows listed first (reason a code, note the engine's words); undo is the batch id for undo. A plan counts as applied from the moment its run starts: one whose batch is rolled back later (by recover or by the window) is not applied again, and one whose apply was killed before its first rename is used up too, with nothing renamed (make a new plan). error.code partial (exit 1, result kept): some items renamed and some not, or all renamed but the journal not finished (error.state interrupted, error.items [ { batch, folder, time } ]: recover settles it). Refused with error.code changed and error.items [ { path, why } ], nothing renamed, when any item is no longer what the plan saw, a new name is taken now, or a planned folder is gone or is not the folder the plan was made in. The plan file is not taken as written: apply works the plan out again from its saved source, view, steps and left-out rows, as plan did, and every saved row (folder, old and new name, status, file id, size and time) and folder must equal the result (else changed, nothing renamed, the plan still unused); ready is computed then, never read; a plan file whose steps do not read or whose rows or folders lack the file ids this drive keeps is refused (error.state damaged). While it renames, the planned folders are held (none of them, nor a folder above one, can be renamed or swapped meanwhile), and each item is opened inside its held folder as itself and renamed by that handle only when it is still the very file the plan saw (its file id; its size and time where the drive keeps no ids): anything else at its name, a link among them, is left alone (result failed, reason changed), and an item whose folder below a renamed folder is not reached as itself is left alone (reason folder_changed). Every planned folder is reached again right before renaming, as plan reaches it (local folders walked step by step and never through a link but a junction onto a local drive or mounted volume; folders on a server the person uses by the path rule and a probe, links on the share followed by the server): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing renamed. Refused (error.state): not_ready; done (applied already, its batch in detail); interrupted (this plan's apply, or another batch over the same items, was cut short: error.items [ { batch, folder, time } ], see recover; an interrupted batch elsewhere does not block); own_folder. busy (error.state running) while another apply of the same plan, or another VibeRename over the same items, runs, or when another apply over the same folders started at the same moment and its batch is the earlier one (error.items names it; nothing renamed, and the plan stays applicable). An apply in which no item could be renamed leaves no batch, and its plan stays applicable. With VibeRename's settings folder not on this PC the result also holds settings: \"not_read\" (beside a refusal too, with its own summary): the window's last folder was not taken as a server you use.",
+    result: "summary, then applied { plan, undo, counts { renamed, failed }, items [ { from, to, result, reason, note } ], items_total, more }: as the run itself reports it, failed rows listed first (reason a code, note the engine's words); undo is the batch id for undo. A plan counts as applied from the moment its run starts: one whose batch is rolled back later (by recover or by the window) is not applied again, and one whose apply was killed before its first rename is used up too, with nothing renamed (make a new plan). error.code partial (exit 1, result kept): some items renamed and some not, or all renamed but the journal not finished (error.state interrupted, error.items [ { batch, folder, time } ]: recover settles it). Refused with error.code changed and error.items [ { path, why } ], nothing renamed, when any item is no longer what the plan saw, a new name is taken now, or a planned folder is gone or is not the folder the plan was made in. The plan file is not taken as written: apply works the plan out again from its saved source, view, steps and left-out rows, as plan did, and every row it renames (folder, old and new name, status, file id, size and time) and every folder must equal the result (else changed, nothing renamed, the plan still unused), as the window's check before its Rename looks only at the rows it renames: a row that only keeps its name, gone or changed, and a file that came since (not in the plan: never renamed) do not stop it; ready is computed then, never read; a plan file whose steps do not read or whose rows or folders lack the file ids this drive keeps is refused (error.state damaged). While it renames, the planned folders are held (none of them, nor a folder above one, can be renamed or swapped meanwhile), and each item is opened inside its held folder as itself and renamed by that handle only when it is still the very file the plan saw (its file id; its size and time where the drive keeps no ids): anything else at its name, a link among them, is left alone (result failed, reason changed), and an item whose folder below a renamed folder is not reached as itself is left alone (reason folder_changed). Every planned folder is reached again right before renaming, as plan reaches it (local folders walked step by step and never through a link but a junction onto a local drive or mounted volume; folders on a server the person uses by the path rule and a probe, links on the share followed by the server): one that cannot pass is refused (error.state link, link_elsewhere, odd_name, placeholder, too_deep, device, unknown_folder, unknown_server; error.path), nothing renamed. Refused (error.state): not_ready; done (applied already, its batch in detail); interrupted (this plan's apply, or another batch over the same items, was cut short: error.items [ { batch, folder, time } ], see recover; an interrupted batch elsewhere does not block); own_folder. busy (error.state running) while another apply of the same plan, or another VibeRename over the same items, runs, or when another apply over the same folders started at the same moment and its batch is the earlier one (error.items names it; nothing renamed, and the plan stays applicable). An apply in which no item could be renamed leaves no batch, and its plan stays applicable. With VibeRename's settings folder not on this PC the result also holds settings: \"not_read\" (beside a refusal too, with its own summary): the window's last folder was not taken as a server you use.",
     values: &[("result", &["renamed", "failed"]), ("reason", &["in_use", "denied", "taken", "gone", "changed", "folder_changed", "write_protected", "name_refused", "too_long", "journal", "put_back", "stranded", "failed"])],
     startable: true,
     ends: true,
@@ -2668,7 +2668,7 @@ fn rederive(env: &Env, plan: &PlanFile) -> Result<Derived, Doc> {
     };
     let v = &plan.view;
     let view = ViewOpts { what: v.what, filter: v.filter.clone(), show_hidden: v.hidden, sort: v.sort, asc: !v.descending };
-    let d = derive(env, &source, &view, compiled, Leave::Saved(&plan.excluded), &first, "nothing was renamed")?;
+    let mut d = derive(env, &source, &view, compiled, Leave::Saved(&plan.excluded), &first, "nothing was renamed")?;
     let differ = same_as_saved(plan, &d)?;
     if !differ.is_empty() {
         // Why, item by item, in the window's words where it can tell: its check before its Rename
@@ -2691,6 +2691,17 @@ fn rederive(env: &Env, plan: &PlanFile) -> Result<Derived, Doc> {
         }
         items.truncate(ITEMS_LIMIT);
         return Err(Doc::fail("changed", "Some items changed since the plan was made, so nothing was renamed. Make a new plan.".into()).also("items", items));
+    }
+    // A file the plan file does not list came since: never renamed, never in the batch; ready is
+    // judged on the plan's own rows (something renamed, none in conflict or invalid).
+    let listed: HashSet<String> = plan.items.iter().map(|i| plan::key(&i.dir.join(&i.from))).collect();
+    let keep: Vec<bool> = d.items.iter().map(|i| listed.contains(&plan::key(&i.dir.join(&i.from)))).collect();
+    if keep.contains(&false) {
+        let mut k = keep.iter();
+        d.items.retain(|_| *k.next().unwrap_or(&false));
+        let mut k = keep.iter();
+        d.links.retain(|_| *k.next().unwrap_or(&false));
+        d.ready = d.items.iter().any(|i| i.status == "rename") && !d.items.iter().any(|i| i.status == "conflict" || i.status == "invalid");
     }
     Ok(d)
 }
@@ -2717,15 +2728,20 @@ fn same_as_saved(plan: &PlanFile, d: &Derived) -> Result<Vec<J>, Doc> {
     for f in d.folders.iter().filter(|f| folders.get(&plan::key(&f.dir)) != Some(&f.id)) {
         differ.push(o! { "path": path_j(&f.dir), "why": NOT_THE_FOLDER });
     }
+    // Only the rows the plan renames decide, as the window's check before its Rename looks only at
+    // those (owner's ruling, 2026-12-01): a row that keeps its name, gone or changed, and a file
+    // the plan file does not list (it came since: `rederive` leaves it out of the batch) never stop
+    // the batch. A row renamed on either side must be equal; a name the batch needs taken now makes
+    // its row a conflict, so it still differs.
     for i in &d.items {
         match saved.get(&key(i)) {
             Some(s) if same(s, i) => {}
-            Some(_) => differ.push(o! { "path": path_j(&i.dir.join(&i.from)), "why": "the plan file does not say what plan works out for it now" }),
-            None => differ.push(o! { "path": path_j(&i.dir.join(&i.from)), "why": "the plan file does not list it" }),
+            Some(s) if s.status == "rename" || i.status == "rename" => differ.push(o! { "path": path_j(&i.dir.join(&i.from)), "why": "the plan file does not say what plan works out for it now" }),
+            _ => {}
         }
     }
     let derived: HashSet<String> = d.items.iter().map(key).collect();
-    for i in plan.items.iter().filter(|i| !derived.contains(&key(i))) {
+    for i in plan.items.iter().filter(|i| i.status == "rename" && !derived.contains(&key(i))) {
         differ.push(o! { "path": path_j(&i.dir.join(&i.from)), "why": "plan does not list it now" });
     }
     let derived_folders: HashSet<String> = d.folders.iter().map(|f| plan::key(&f.dir)).collect();
