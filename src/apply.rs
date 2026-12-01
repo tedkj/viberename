@@ -337,6 +337,41 @@ pub struct Item {
     /// written before it was kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub given_up: bool,
+    /// Where it has no file id (FAT, exFAT, a share that gives none): what it was when it was
+    /// renamed, so Undo and recovery never take another file at its name for it (adapt round 6).
+    /// None in journals written before it was kept (those go by name and kind, as they did).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<Stamp>,
+}
+
+/// An item without a file id as it was renamed: a file's size and last write, a folder's
+/// creation time (FILETIME ticks; 0 where the drive keeps none). A rename changes none of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified: u64,
+    #[serde(default)]
+    pub created: u64,
+}
+
+impl Stamp {
+    /// Of an entry as Windows lists it.
+    pub fn of(f: &fsx::Found) -> Stamp {
+        Stamp { size: if f.is_dir() { 0 } else { f.size }, modified: f.modified, created: f.created }
+    }
+
+    /// Whether what is at the item's name now (`is_dir`, `size`, `modified`, `created`) may be the
+    /// item: a file by its size and last write; a folder by its creation time where both are
+    /// known, else by its kind alone (the caller checks the kind).
+    pub fn fits(&self, is_dir: bool, size: u64, modified: u64, created: u64) -> bool {
+        if is_dir {
+            self.created == 0 || created == 0 || self.created == created
+        } else {
+            self.size == size && self.modified == modified
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1627,7 +1662,7 @@ pub fn new_batch_id() -> String {
 /// its plan's applied mark before the first rename, so a later look at the journal tells whether
 /// that run ever started (src/cli.rs `claim`).
 pub fn rename_as(j: &Journal, id: &str, folder: &str, renames: &[Rename], mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    rename_typed(j, id, folder, renames, None, &|_| None, mover, progress)
+    rename_typed(j, id, folder, renames, None, None, &|_| None, mover, progress)
 }
 
 /// `rename_as` with `typed`: for a folder the renames name, the spelling the person typed when it
@@ -1635,16 +1670,19 @@ pub fn rename_as(j: &Journal, id: &str, folder: &str, renames: &[Rename], mover:
 /// `ids`: each rename's file id as the caller proved it (the command line's plan ids, one per
 /// rename, the very ids its mover proves before each rename), recorded as they are and never read
 /// by path; None (the window): read from one listing per folder (`fill_ids`), as always.
+/// `stamps`: likewise each rename's size and time as the caller proved them, for an item without
+/// an id (the command line's plan rows: a file's size and last write); what is not given there
+/// (the window's, and a folder's creation time) is read from the entry itself (`fill_stamps`).
 #[allow(clippy::too_many_arguments)]
-pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], ids: Option<&[Option<u128>]>, typed: &dyn Fn(&Path) -> Option<PathBuf>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    if ids.is_some_and(|v| v.len() != renames.len()) {
+pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], ids: Option<&[Option<u128>]>, stamps: Option<&[Option<Stamp>]>, typed: &dyn Fn(&Path) -> Option<PathBuf>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+    if ids.is_some_and(|v| v.len() != renames.len()) || stamps.is_some_and(|v| v.len() != renames.len()) {
         return Err("Nothing was renamed: the file ids do not match the renames".into());
     }
     let mut items: Vec<Item> = renames
         .iter()
         .enumerate()
         .filter(|(_, r)| r.from != r.to)
-        .map(|(k, r)| Item { dir: r.dir.clone(), from: r.from.clone(), to: r.to.clone(), is_dir: r.is_dir, temp: None, id: ids.and_then(|v| v[k]), given_up: false })
+        .map(|(k, r)| Item { dir: r.dir.clone(), from: r.from.clone(), to: r.to.clone(), is_dir: r.is_dir, temp: None, id: ids.and_then(|v| v[k]), given_up: false, stamp: stamps.and_then(|v| v[k]) })
         .collect();
     if items.is_empty() {
         return Ok(Report::default());
@@ -1663,6 +1701,7 @@ pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], ids
     if ids.is_none() {
         fill_ids(&mut items);
     }
+    fill_stamps(&mut items);
     let at: Vec<String> = items.iter().map(|i| i.from.clone()).collect();
     let n = items.len();
     let roots = roots_of(&items);
@@ -2086,10 +2125,14 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
         // "Gone" only when Windows says so and the item's folder answers; a look that was
         // refused is unknown (C23), and so is one in a folder that does not answer (FEA3). A
         // folder gone from one that answers above it was renamed, moved or deleted (RVC2-7).
-        match fsx::stat(&p).map(|f| f.name) {
-            Ok(n) if n == cur[i] && !same_file() => skipped.push((p.display().to_string(), "another file has this name now; the renamed one was renamed since".into())),
-            Ok(n) if n == cur[i] => want.push((i, it.from.clone())),
-            Ok(n) => skipped.push((dirs[i].join(&n).display().to_string(), "renamed since".into())),
+        // Without an id, the stamp the batch kept (adapt round 6): a file of another size or last
+        // write, a folder of another creation time, or another kind at the name is not this item.
+        // A batch from before stamps were kept goes by the name, as it did.
+        let same_stamp = |f: &fsx::Found| it.id.is_some() || (f.is_dir() == it.is_dir && it.stamp.is_none_or(|s| s.fits(f.is_dir(), f.size, f.modified, f.created)));
+        match fsx::stat(&p) {
+            Ok(f) if f.name == cur[i] && (!same_file() || !same_stamp(&f)) => skipped.push((p.display().to_string(), "another file has this name now; the renamed one was renamed since".into())),
+            Ok(f) if f.name == cur[i] => want.push((i, it.from.clone())),
+            Ok(f) => skipped.push((dirs[i].join(&f.name).display().to_string(), "renamed since".into())),
             Err(_) if unanswered(&dirs[i]) => {
                 unreached.push((&dirs[i], None));
                 skipped.push((p.display().to_string(), unreached_words(Reach::Away, "")));
@@ -2146,6 +2189,32 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
 }
 
 /// Each item's file id, from one listing per folder (None where the volume has no stable ids).
+/// Each item without a file id gets its stamp (`Stamp`), as the entry is now, right before the
+/// rename (which changes none of it): what the caller gave is kept; what is missing (all of it
+/// for the window, a folder's creation time for the command line) is read from the entry by its
+/// listing (`fsx::stat`, nothing opened). One that cannot be read keeps none: its Undo goes by
+/// name and kind, as before stamps were kept.
+fn fill_stamps(items: &mut [Item]) {
+    for it in items.iter_mut().filter(|i| i.id.is_none()) {
+        let missing = match it.stamp {
+            None => true,
+            Some(s) => it.is_dir && s.created == 0,
+        };
+        if !missing {
+            continue;
+        }
+        if let Ok(f) = fsx::stat(&it.dir.join(&it.from))
+            && f.is_dir() == it.is_dir
+        {
+            let now = Stamp::of(&f);
+            it.stamp = Some(match it.stamp {
+                Some(s) => Stamp { created: now.created, ..s },
+                None => now,
+            });
+        }
+    }
+}
+
 fn fill_ids(items: &mut [Item]) {
     let mut by_dir: HashMap<String, Option<HashMap<String, u128>>> = HashMap::new();
     for it in items.iter_mut() {
