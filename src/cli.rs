@@ -1576,7 +1576,12 @@ impl Mover for HandleMover<'_> {
         // was then taken to its planned name from wherever it had been put).
         let h = match own {
             Some(held) if held.delete => held.handle,
-            _ => open_rel(at, &name, ACCESS_DELETE | ACCESS_READ_ATTRIBUTES, SHARE_READ_WRITE, OPT_AS_ITSELF | OPT_NO_RECALL).map_err(err)?,
+            // A hold of its own without DELETE (another program had it open without delete sharing
+            // at the start) goes first: VibeRename's own handle must not be what refuses the rename.
+            other => {
+                drop(other);
+                open_rel(at, &name, ACCESS_DELETE | ACCESS_READ_ATTRIBUTES, SHARE_READ_WRITE, OPT_AS_ITSELF | OPT_NO_RECALL).map_err(err)?
+            }
         };
         if !Self::proves(&h, &want, serial) {
             return Err(err(fsx::NOT_THE_ITEM));
@@ -1710,10 +1715,17 @@ impl WindowRun {
                 continue;
             }
             let wants_delete = renamed.contains(&k);
-            let got = match HeldDir::by_path(d, wants_delete) {
+            let got = match HeldDir::by_path(d, wants_delete, SHARE_READ_WRITE) {
                 // Someone has it open without delete sharing: held without DELETE, so only its own
                 // rename meets that program.
-                Err(32) if wants_delete => HeldDir::by_path(d, false),
+                Err(32) if wants_delete => HeldDir::by_path(d, false, SHARE_READ_WRITE),
+                r => r,
+            };
+            // Someone has it open WITH DELETE access (review r3): held sharing everything, so its
+            // items are renamed as at HEAD (renames relative to the held handle still cannot be led
+            // elsewhere; only the hold's guard against a swap is given up for this folder).
+            let got = match got {
+                Err(32) => HeldDir::by_path(d, false, SHARE_READ_WRITE | 4),
                 r => r,
             };
             match got {
@@ -1751,13 +1763,15 @@ impl WindowRun {
 
 impl HeldDir {
     /// The window's folder `path` held (`WindowRun::hold`): opened by its path in its `\\?\` form,
-    /// a link on the way followed as the window always followed it, then held as `of` holds one.
-    /// Not a folder: ERROR_DIRECTORY. Windows' error code when it cannot be opened.
-    fn by_path(path: &Path, renamed: bool) -> Result<HeldDir, u32> {
+    /// a link on the way followed as the window always followed it, then held as `of` holds one,
+    /// shared as `share` says (no delete sharing, but where another program has it open with
+    /// DELETE access: `WindowRun::hold`). Not a folder: ERROR_DIRECTORY. Windows' error code when
+    /// it cannot be opened.
+    fn by_path(path: &Path, renamed: bool, share: u32) -> Result<HeldDir, u32> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS};
         let access = ACCESS_TRAVERSE | ACCESS_READ_ATTRIBUTES | if renamed { ACCESS_DELETE } else { 0 };
-        let f = std::fs::OpenOptions::new().access_mode(access | ACCESS_SYNC).share_mode(SHARE_READ_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(fsx::verbatim(path)).map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
+        let f = std::fs::OpenOptions::new().access_mode(access | ACCESS_SYNC).share_mode(share).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(fsx::verbatim(path)).map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
         let handle = OwnedHandle::from(f);
         match Look::of(&handle) {
             Some(l) if l.is_dir() => {}

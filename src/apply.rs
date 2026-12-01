@@ -1735,12 +1735,16 @@ fn blocked<'c>(all: &[Batch], pos: usize, live: &dyn Fn(&str) -> bool, canon: &d
         return Some(if given_up == 0 { "Nothing of it is left to undo".into() } else { given_up_why(given_up, false) });
     }
     let mine = canon(pos).map(|c| touched(&c));
+    let mine_text = touched(b);
     for (k, newer) in all[..pos].iter().enumerate().filter(|(_, n)| n.state != State::Undone) {
         let theirs = canon(k).map(|c| touched(&c));
-        let touch = match (&mine, &theirs) {
-            (Some(a), Some(t)) => overlaps(a, t),
-            _ => true,
-        };
+        // The batches' own text overlapping blocks too (review r3): a canonical form taken from a
+        // root above a junction keeps the text below it, so neither comparison alone sees all.
+        let touch = overlaps(&mine_text, &touched(newer))
+            || match (&mine, &theirs) {
+                (Some(a), Some(t)) => overlaps(a, t),
+                _ => true,
+            };
         if touch {
             if newer.unfinished() && live(&newer.id) {
                 return Some("Another VibeRename is renaming these items right now".into());
