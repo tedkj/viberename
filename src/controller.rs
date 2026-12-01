@@ -520,7 +520,8 @@ impl App {
             rx,
             wake: deps.wake,
             worker,
-            journal: Arc::new(Journal::new(deps.journal)),
+            // Overlaps between batches judged by the folders the paths reach (window round 1).
+            journal: Arc::new(Journal::new(deps.journal).with_canon(crate::cli::window_canonical_batch)),
             store: deps.prefs,
             pick: deps.pick_folder,
             copy: deps.copy,
@@ -1599,7 +1600,7 @@ impl App {
                     None => go.push(r),
                 }
             }
-            renamed(apply::rename(&j, &label, &go, &mut apply::Disk, progress), stale)
+            renamed(apply::rename(&j, &label, &go, &mut apply::ByHandle::new(), progress), stale)
         });
     }
 
@@ -1766,7 +1767,7 @@ impl App {
             return;
         }
         let j = self.journal.clone();
-        self.run(Op::Undo, move |progress| apply::undo(&j, &id, &mut apply::Disk, progress));
+        self.run(Op::Undo, move |progress| apply::undo(&j, &id, &mut apply::ByHandle::new(), progress));
     }
 
     fn open_history(self: &Rc<Self>) {
@@ -1863,7 +1864,7 @@ impl App {
         // Giving up is a finish (RVCD4-1); the report says what was given up. On what the question
         // here said, not what the journal says now (RVC6-2).
         self.run(Op::Recover { finish, undo }, move |progress| {
-            if give_up { apply::give_up(&j, &b.id, b.waiting.as_ref(), &mut apply::Disk, progress) } else { apply::recover(&j, &b.id, finish, &mut apply::Disk, progress) }
+            if give_up { apply::give_up(&j, &b.id, b.waiting.as_ref(), &mut apply::ByHandle::new(), progress) } else { apply::recover(&j, &b.id, finish, &mut apply::ByHandle::new(), progress) }
         });
     }
 

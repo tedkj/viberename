@@ -1200,8 +1200,8 @@ fn read_dates(env: &Env, l: &Listing) {
 
 // ---------- the person's files renamed by handle (the companion's mover) ----------
 //
-// The window renames by path (its own mover, the full paths handed to Windows); the companion never
-// does (a test pins it by name: `the_companion_never_renames_by_path`). Its engine
+// The companion never renames by path (a test pins it by name: `the_companion_never_renames_by_path`;
+// the window's mover is this one too since window round 1: `WindowRun` below). Its engine
 // calls (`rename_typed`, `undo`, `recover_to`) get `HandleMover`: every folder a batch renames in
 // is reached by the guard's walk and HELD from the start, opened again as itself with no delete
 // sharing (so neither it nor any folder above it can be renamed, deleted or swapped for a link),
@@ -1302,26 +1302,53 @@ struct Look {
     id: Option<(u64, u128)>,
 }
 
+/// How a handle's attributes and reparse tag are asked (`tag_info`; a test hands in a file system
+/// that does not know the question).
+type TagQuery = fn(windows_sys::Win32::Foundation::HANDLE) -> Result<(u32, u32), u32>;
+
+/// Attributes and reparse tag (`FileAttributeTagInfo`), or Windows' error code.
+fn tag_info(raw: windows_sys::Win32::Foundation::HANDLE) -> Result<(u32, u32), u32> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx};
+    // SAFETY: plain data, filled by the call on an open handle, the size given.
+    unsafe {
+        let mut t: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(raw, FileAttributeTagInfo, (&mut t as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) != 0 {
+            Ok((t.FileAttributes, t.ReparseTag))
+        } else {
+            Err(windows_sys::Win32::Foundation::GetLastError())
+        }
+    }
+}
+
 impl Look {
     fn of(h: &OwnedHandle) -> Option<Look> {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandleEx};
+        Look::with(h, tag_info)
+    }
+
+    /// `of` with the tag question given. FAT and exFAT do not know `FileAttributeTagInfo`
+    /// (ERROR_INVALID_PARAMETER, or "not supported": window round 1, review r2): there the
+    /// attributes are the basic information's and the tag none (those file systems keep no
+    /// reparse points); attributes that still carry the reparse bit count as a link.
+    fn with(h: &OwnedHandle, tag: TagQuery) -> Option<Look> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FILE_STANDARD_INFO, FileBasicInfo, FileStandardInfo, GetFileInformationByHandleEx};
         let raw = h.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
         // SAFETY: plain data, filled by the calls on an open handle, each the size given.
-        unsafe {
-            let mut t: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        let (b, s) = unsafe {
             let mut b: FILE_BASIC_INFO = std::mem::zeroed();
             let mut s: FILE_STANDARD_INFO = std::mem::zeroed();
-            let ok = GetFileInformationByHandleEx(raw, FileAttributeTagInfo, (&mut t as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) != 0
-                && GetFileInformationByHandleEx(raw, FileBasicInfo, (&mut b as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32) != 0
+            let ok = GetFileInformationByHandleEx(raw, FileBasicInfo, (&mut b as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32) != 0
                 && GetFileInformationByHandleEx(raw, FileStandardInfo, (&mut s as *mut FILE_STANDARD_INFO).cast(), size_of::<FILE_STANDARD_INFO>() as u32) != 0;
-            ok.then(|| Look {
-                attrs: t.FileAttributes,
-                tag: if t.FileAttributes & ATTR_REPARSE != 0 { t.ReparseTag } else { 0 },
-                size: s.EndOfFile.max(0) as u64,
-                modified: b.LastWriteTime.max(0) as u64,
-                id: fsx::handle_identity(h),
-            })
-        }
+            if !ok {
+                return None;
+            }
+            (b, s)
+        };
+        let (attrs, tag) = match tag(raw) {
+            Ok((a, t)) => (a, if a & ATTR_REPARSE != 0 { t } else { 0 }),
+            Err(1 | 50 | 87) => (b.FileAttributes, if b.FileAttributes & ATTR_REPARSE != 0 { TAG_SURROGATE } else { 0 }),
+            Err(_) => return None,
+        };
+        Some(Look { attrs, tag, size: s.EndOfFile.max(0) as u64, modified: b.LastWriteTime.max(0) as u64, id: fsx::handle_identity(h) })
     }
     fn is_link(&self) -> bool {
         self.attrs & ATTR_REPARSE != 0 && self.tag & TAG_SURROGATE != 0
@@ -1606,6 +1633,147 @@ fn hold(dirs: Vec<(PathBuf, Reached)>, renamed: &HashSet<String>, then: &str) ->
         drop(r);
     }
     Ok(held)
+}
+
+// ---------- the window's renames by handle (window round 1) ----------
+//
+// The window renamed by path (Windows' move call on the full paths), so a folder swapped
+// for a junction in the middle of a run led the rest of its renames elsewhere. Its mover now is
+// `HandleMover` too (`apply::ByHandle` on `WindowRun`): when the run starts (`Mover::start`) every
+// folder its items are in is opened by the path the window renames in, the person's own junctions
+// followed as always (a folder moved to D: by a junction, a share, a mapped drive), and HELD as the
+// companion holds its folders (no delete sharing: neither it nor a folder above it can be renamed
+// or swapped while the run lasts; a folder the batch renames held with DELETE access and renamed by
+// that handle); every item is then opened relative to its held folder, as itself, proved to be the
+// item the batch records (its file id where this PC's volume keeps ids) and renamed by that handle.
+// On another machine (the held folder's own final path is a `\\?\UNC\` one: a share, a mapped
+// drive, a junction to a share) the new name is given under that final path, as the companion does
+// on a share, and the item is proved by kind only (a server's listing ids and handle ids need not
+// agree).
+
+// Review r2 (ordinary use first): only the folders of items that MOVE in this run are held; a
+// folder that cannot be opened is not held and its items fail one by one with the words the window
+// always gave (gone: "it is no longer there"; any other: Windows' own); a folder the batch renames
+// that another program holds without delete sharing (a console standing in it) is held without
+// DELETE, so only its own rename fails ("it is open in another program") and everything inside it
+// is renamed as before. On FAT and exFAT (no file ids, no reparse points: no junction can be put in
+// a folder's place there) the window renames by path as it always did.
+
+/// The window's run of `HandleMover` (`apply::ByHandle`): no hook, its folders held by path at the
+/// run's start (`hold`).
+pub(crate) struct WindowRun {
+    m: HandleMover<'static>,
+    /// Folders that could not be opened at the start, by key, with Windows' error code.
+    unheld: HashMap<String, u32>,
+    /// Folders on FAT or exFAT, by key: renamed in by path by the window's own mover (`on_fat`), as the window always did.
+    by_path: HashSet<String>,
+    /// The file system's name of an open folder (`fs_name`; a test hands in "FAT32").
+    fs_of: fn(&OwnedHandle) -> String,
+}
+
+/// The file system's name of the volume an open handle is on ("NTFS", "FAT32", "exFAT"; "" when
+/// it cannot be read).
+fn fs_name(h: &OwnedHandle) -> String {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut name = [0u16; 64];
+    // SAFETY: an open handle; only the file system's name is asked for, into a buffer of the length given.
+    let ok = unsafe { GetVolumeInformationByHandleW(h.as_raw_handle() as _, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), name.as_mut_ptr(), name.len() as u32) } != 0;
+    if !ok {
+        return String::new();
+    }
+    String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(0)])
+}
+
+/// A FAT-family file system (FAT, FAT32, exFAT): no ids, no reparse points.
+fn fat_family(fs: &str) -> bool {
+    ["FAT", "FAT12", "FAT16", "FAT32", "EXFAT", "VFAT"].contains(&fs.to_ascii_uppercase().as_str())
+}
+
+impl WindowRun {
+    pub(crate) fn new() -> WindowRun {
+        // A hook with no state: the box of a zero-sized value allocates nothing.
+        let hook: &'static mut NoHook = Box::leak(Box::new(NoHook));
+        WindowRun { m: HandleMover::new(hook, HashMap::new(), Vec::new()), unheld: HashMap::new(), by_path: HashSet::new(), fs_of: fs_name }
+    }
+
+    /// Hold the folder of every item in `moving` (each batch item's folder as the run finds it is
+    /// `dirs[i]`), a folder the batch renames with DELETE access where it can be, and expect each
+    /// item as `items` records it. Nothing here ends the run: a folder that cannot be opened is
+    /// remembered and its items fail one by one (`rename_item`).
+    pub(crate) fn hold(&mut self, dirs: &[PathBuf], items: &[apply::Item], cur: &[String], moving: &[usize]) {
+        let renamed: HashSet<String> = moving.iter().filter(|&&i| items[i].is_dir).map(|&i| plan::key(&dirs[i].join(&cur[i]))).collect();
+        let mut remote: HashSet<String> = HashSet::new();
+        for &i in moving {
+            let d = &dirs[i];
+            let k = plan::key(d);
+            if self.m.held.contains_key(&k) || self.unheld.contains_key(&k) || self.by_path.contains(&k) {
+                continue;
+            }
+            let wants_delete = renamed.contains(&k);
+            let got = match HeldDir::by_path(d, wants_delete) {
+                // Someone has it open without delete sharing: held without DELETE, so only its own
+                // rename meets that program.
+                Err(32) if wants_delete => HeldDir::by_path(d, false),
+                r => r,
+            };
+            match got {
+                Ok(h) if fat_family(&(self.fs_of)(&h.handle)) => {
+                    self.by_path.insert(k);
+                }
+                Ok(h) => {
+                    if h.nt.is_some() {
+                        remote.insert(k.clone());
+                    }
+                    self.m.held.insert(k, h);
+                }
+                Err(code) => {
+                    self.unheld.insert(k, if matches!(code, 2 | 3 | 267) { 3 } else { code });
+                }
+            }
+        }
+        self.m.expect = items.iter().zip(dirs).map(|(i, d)| Expect { id: i.id.filter(|_| !remote.contains(&plan::key(d))), stamp: None, is_dir: i.is_dir, link_ok: true }).collect();
+    }
+
+    pub(crate) fn rename_item(&mut self, item: usize, from: &Path, to: &Path) -> Result<(), RenameError> {
+        let k = from.parent().map(plan::key).unwrap_or_default();
+        if let Some(&code) = self.unheld.get(&k) {
+            return Err(RenameError { code });
+        }
+        self.m.rename_item(item, from, to)
+    }
+
+    /// Is `from`'s folder on FAT or exFAT (`by_path`): renamed in by path, by the window's own
+    /// mover (`apply::ByHandle`), as the window always did.
+    pub(crate) fn on_fat(&self, from: &Path) -> bool {
+        from.parent().is_some_and(|d| self.by_path.contains(&plan::key(d)))
+    }
+}
+
+impl HeldDir {
+    /// The window's folder `path` held (`WindowRun::hold`): opened by its path in its `\\?\` form,
+    /// a link on the way followed as the window always followed it, then held as `of` holds one.
+    /// Not a folder: ERROR_DIRECTORY. Windows' error code when it cannot be opened.
+    fn by_path(path: &Path, renamed: bool) -> Result<HeldDir, u32> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS};
+        let access = ACCESS_TRAVERSE | ACCESS_READ_ATTRIBUTES | if renamed { ACCESS_DELETE } else { 0 };
+        let f = std::fs::OpenOptions::new().access_mode(access | ACCESS_SYNC).share_mode(SHARE_READ_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(fsx::verbatim(path)).map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
+        let handle = OwnedHandle::from(f);
+        match Look::of(&handle) {
+            Some(l) if l.is_dir() => {}
+            Some(_) => return Err(267),
+            None => return Err(5),
+        }
+        // Its own final path: on another machine `\\?\UNC\server\share\...`, as the object manager
+        // names it `\??\UNC\server\share\...`. One that cannot be read is this PC's.
+        let mut buf = vec![0u16; 32_768];
+        // SAFETY: the open handle and a buffer of the length given; flags 0: the normalised DOS name.
+        let n = unsafe { GetFinalPathNameByHandleW(handle.as_raw_handle() as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let nt = (n > 0 && n < buf.len() && buf[..n].starts_with(&unc)).then(|| [92, 63, 63, 92].iter().copied().chain(buf[4..n].iter().copied()).collect());
+        let serial = fsx::handle_identity(&handle).map(|i| i.0);
+        Ok(HeldDir { path: path.to_path_buf(), handle, serial, nt, delete: renamed })
+    }
 }
 
 // ---------- the document ----------
@@ -2765,6 +2933,7 @@ fn blocking(j: &Journal, rows: &[&SavedItem], engine_dir: &dyn Fn(&Path) -> Path
 /// judge an overlap: such a folder is never the same as one on this PC's disks). None: a folder
 /// the walk refuses (a link on the way, a placeholder, an odd name, an error): not known.
 fn canonical_dir(dir: &Path) -> Option<PathBuf> {
+    CANON_WALKS.with(|n| n.set(n.get() + 1));
     if !matches!(guard::classify(dir), Ok(guard::Form::Drive)) {
         return Some(dir.to_path_buf());
     }
@@ -2793,20 +2962,50 @@ fn canonical_dir(dir: &Path) -> Option<PathBuf> {
 /// `canonical_dir` gives it (the batch's own text where it recorded none other: an old or a
 /// window-written batch is resolved by the walk now); None when a folder of it cannot be told,
 /// which counts as overlapping everything.
-fn canonical_batch(b: &apply::Batch) -> Option<apply::Batch> {
-    let mut seen: HashMap<String, PathBuf> = HashMap::new();
+fn canonical_batch(b: &apply::Batch, cache: &mut apply::CanonCache) -> Option<apply::Batch> {
     let mut c = b.clone();
     for it in &mut c.items {
-        let k = plan::key(&it.dir);
-        let dir = match seen.get(&k) {
-            Some(d) => d.clone(),
-            None => {
-                let d = canonical_dir(&it.dir)?;
-                seen.insert(k, d.clone());
-                d
-            }
+        it.dir = cached_dir(&it.dir, cache)?;
+    }
+    Some(c)
+}
+
+thread_local! {
+    /// Folders walked by `canonical_dir` on this thread (a test counts what a judgement costs).
+    static CANON_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many folders `canonical_dir` walked on this thread so far (tests: the cost of a judgement).
+#[doc(hidden)]
+pub fn canonical_walks() -> usize {
+    CANON_WALKS.with(|n| n.get())
+}
+
+/// `canonical_dir` of `dir` through the judgement's cache.
+fn cached_dir(dir: &Path, cache: &mut apply::CanonCache) -> Option<PathBuf> {
+    cache.entry(plan::key(dir)).or_insert_with(|| canonical_dir(dir)).clone()
+}
+
+/// The window's batches in canonical form for overlaps (window round 1, `Journal::with_canon` in the
+/// controller), so two batches over the same files through a junction's spelling and the folder's
+/// own block each other's Undo in the window too. Review r2 (History was 8 times slower): only each
+/// batch's ROOTS are walked (once per judgement, through its cache); an item's folder is its root's
+/// canonical form with the rest of its text, which holds for the window's own batches (its scan
+/// lists a link inside a folder as an item and never goes through one); an item under no root is
+/// walked itself. Where a folder cannot be told (a link the walk refuses, an odd name such as a
+/// trailing dot, which the window can make), the batch's own text, as the window always judged it:
+/// one it cannot tell must not block every other Undo.
+pub fn window_canonical_batch(b: &apply::Batch, cache: &mut apply::CanonCache) -> Option<apply::Batch> {
+    let mut c = b.clone();
+    for it in &mut c.items {
+        let root = b.roots.iter().filter_map(|r| it.dir.strip_prefix(&r.dir).ok().map(|rest| (r, rest))).max_by_key(|(r, _)| r.dir.as_os_str().len());
+        let new = match root {
+            Some((r, rest)) => cached_dir(&r.dir, cache).map(|d| if rest.as_os_str().is_empty() { d } else { d.join(rest) }),
+            None => cached_dir(&it.dir, cache),
         };
-        it.dir = dir;
+        if let Some(d) = new {
+            it.dir = d;
+        }
     }
     Some(c)
 }

@@ -39,8 +39,55 @@ pub trait Mover {
     fn begin(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// Called once per run before its batch is saved: each batch item's folder as the run finds
+    /// it (`dirs_now`), the items, each item's name now, and which items this run moves. The
+    /// window's mover holds the folders of the moving items from here (`ByHandle`); an Err ends the
+    /// run there with nothing renamed and the batch as it was. The command line's mover holds its
+    /// folders from before the run.
+    fn start(&mut self, _dirs: &[PathBuf], _items: &[Item], _cur: &[String], _moving: &[usize]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
+/// The window's mover (window round 1): every rename by handle, relative to a folder held for the
+/// whole run, each item proved to be the one the batch records (src/cli.rs `WindowRun`, the command
+/// line's `HandleMover` with its folders held by the window's paths). A folder swapped for a link
+/// in the middle of a run cannot lead a rename elsewhere.
+pub struct ByHandle(crate::cli::WindowRun);
+
+impl ByHandle {
+    pub fn new() -> ByHandle {
+        ByHandle(crate::cli::WindowRun::new())
+    }
+}
+
+impl Default for ByHandle {
+    fn default() -> ByHandle {
+        ByHandle::new()
+    }
+}
+
+impl Mover for ByHandle {
+    /// Never by path: a rename without its item is refused (the executor always names it).
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<(), RenameError> {
+        self.0.rename_item(usize::MAX, from, to)
+    }
+
+    fn rename_item(&mut self, item: usize, from: &Path, to: &Path) -> Result<(), RenameError> {
+        // On FAT or exFAT by path, as the window always renamed (review r2).
+        if self.0.on_fat(from) {
+            return fsx::rename(from, to);
+        }
+        self.0.rename_item(item, from, to)
+    }
+
+    fn start(&mut self, dirs: &[PathBuf], items: &[Item], cur: &[String], moving: &[usize]) -> Result<(), String> {
+        self.0.hold(dirs, items, cur, moving);
+        Ok(())
+    }
+}
+
+/// Renames by path (tests, and the window before window round 1).
 pub struct Disk;
 
 impl Mover for Disk {
@@ -421,8 +468,15 @@ pub struct Journal {
     /// callers, `blocked`): None (the window) compares the batches' own text; the command line gives
     /// its walk (every folder resolved to the path the walk reaches, a junction onto a local drive
     /// judged by its target), and None from it means "cannot be told" (counted as overlapping).
-    canon: Option<fn(&Batch) -> Option<Batch>>,
+    canon: Option<Canon>,
 }
+
+/// Folders already put in canonical form during one judgement (`plan::key` of the folder as a
+/// batch names it), shared by every batch that judgement looks at: each folder is walked once.
+pub type CanonCache = HashMap<String, Option<PathBuf>>;
+
+/// How a batch is put in canonical form (`Journal::with_canon`), through a judgement's cache.
+pub type Canon = fn(&Batch, &mut CanonCache) -> Option<Batch>;
 
 /// How a journal's files are reached.
 enum Store {
@@ -462,6 +516,15 @@ fn at_io(e: AtError) -> std::io::Error {
     }
 }
 
+/// FILE_FLAG_OPEN_REPARSE_POINT: a link at the name is opened as itself, never followed.
+const OPEN_AS_ITSELF: u32 = 0x0020_0000;
+
+/// An open file that is a reparse point (a link planted at one of the journal's names).
+fn is_reparse(f: &std::fs::File) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    f.metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0)
+}
+
 /// The journal folder is not there (a reader's journal, `Store::Absent`).
 fn absent() -> std::io::Error {
     std::io::Error::from(std::io::ErrorKind::NotFound)
@@ -480,7 +543,7 @@ impl Journal {
     }
 
     /// This journal with batches judged in canonical form for overlaps (`canon`).
-    pub fn with_canon(mut self, canon: fn(&Batch) -> Option<Batch>) -> Journal {
+    pub fn with_canon(mut self, canon: Canon) -> Journal {
         self.canon = Some(canon);
         self
     }
@@ -488,9 +551,14 @@ impl Journal {
     /// Batch `b` as overlaps are judged on this journal: itself (the window), or its canonical form
     /// (`with_canon`); None when that cannot be told.
     pub fn canonical<'b>(&self, b: &'b Batch) -> Option<std::borrow::Cow<'b, Batch>> {
+        self.canonical_with(b, &mut CanonCache::new())
+    }
+
+    /// `canonical` through a judgement's cache (one walk per folder for all its batches).
+    pub fn canonical_with<'b>(&self, b: &'b Batch, cache: &mut CanonCache) -> Option<std::borrow::Cow<'b, Batch>> {
         match self.canon {
             None => Some(std::borrow::Cow::Borrowed(b)),
-            Some(f) => f(b).map(std::borrow::Cow::Owned),
+            Some(f) => f(b, cache).map(std::borrow::Cow::Owned),
         }
     }
 
@@ -529,7 +597,12 @@ impl Journal {
         let path = self.json(&b.id);
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let r = (|| {
-            let mut f = std::fs::File::create(&tmp)?;
+            // Made new as itself (window round 1): anything left at the temporary name goes first
+            // (a link there is removed itself, never followed), and a link planted again in that
+            // instant makes the save fail; nothing is ever written through one.
+            use std::os::windows::fs::OpenOptionsExt;
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(OPEN_AS_ITSELF).open(&tmp)?;
             f.write_all(&body)?;
             f.sync_all()?;
             drop(f);
@@ -589,13 +662,24 @@ impl Journal {
             Store::Absent => return Err(absent()),
             Store::Path => {}
         }
-        let open = || std::fs::OpenOptions::new().create(true).write(true).truncate(true).share_mode(FILE_SHARE_READ).open(self.log_path(&b.id));
+        // Opened as itself (window round 1): a link planted at the log's name is never truncated
+        // through; it is removed itself and the log made again, once.
+        let open = || std::fs::OpenOptions::new().create(true).write(true).truncate(true).share_mode(FILE_SHARE_READ).custom_flags(OPEN_AS_ITSELF).open(self.log_path(&b.id));
         let mut tries = 0;
+        let mut relinked = false;
         let file = loop {
             match open() {
                 Err(e) if e.raw_os_error() == Some(32) && tries < LOG_TRIES => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(f) if is_reparse(&f) => {
+                    drop(f);
+                    if relinked {
+                        return Err(std::io::Error::other("a link is in the way of the journal's log"));
+                    }
+                    relinked = true;
+                    let _ = std::fs::remove_file(self.log_path(&b.id));
                 }
                 r => break r?,
             }
@@ -661,11 +745,22 @@ impl Journal {
             Store::Absent => return Err(ClaimError::Io(absent())),
             Store::Path => {}
         }
-        let open = || std::fs::OpenOptions::new().write(true).access_mode(WRITE_AND_DELETE).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path);
+        // Opened as itself (window round 1): a link planted at the claim's name is the one thing
+        // deleted when the handle closes, never what it leads to; it goes at once and the claim is
+        // made again, once.
+        let open = || std::fs::OpenOptions::new().write(true).access_mode(WRITE_AND_DELETE).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE | OPEN_AS_ITSELF).open(&path);
         let mut tries = 0;
         let mut cleared = false;
+        let mut relinked = false;
         loop {
             match open() {
+                Ok(f) if is_reparse(&f) => {
+                    drop(f);
+                    if relinked {
+                        return Err(ClaimError::Linked(path.clone()));
+                    }
+                    relinked = true;
+                }
                 Ok(f) => return Ok(Claim(Hold::File(f))),
                 Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && tries < 5 => {
                     tries += 1;
@@ -1406,6 +1501,8 @@ fn run_moves(
             }
         }
     }
+    // The window's mover holds the run's folders now, before the batch is saved (`Mover::start`).
+    mover.start(&dirs, &b.items, cur, &ids)?;
     b.at = cur.to_vec();
     b.boot = if exact { boot_time() } else { 0 };
     let journal = |e: std::io::Error| format!("the journal could not be written ({e})");
@@ -1613,15 +1710,16 @@ pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], ids
 pub fn undo_blocked(j: &Journal, id: &str) -> Option<String> {
     let all = j.all();
     let Some(pos) = all.iter().position(|b| b.id == id) else { return Some("This batch is no longer in the history".into()) };
-    blocked(&all, pos, &|id| j.live(id), &|b| j.canonical(b))
+    let cache = std::cell::RefCell::new(CanonCache::new());
+    blocked(&all, pos, &|id| j.live(id), &|k| j.canonical_with(&all[k], &mut cache.borrow_mut()))
 }
 
 /// Why `all[pos]` cannot be undone (`all` newest first), if it cannot. `live`: is that batch
 /// being run right now (by another VibeRename)?
 ///
-/// `canon`: each batch as overlaps are judged (`Journal::canonical`); a batch that cannot be put
-/// in that form overlaps every other (never a guess that nothing is in the way).
-fn blocked<'b>(all: &'b [Batch], pos: usize, live: &dyn Fn(&str) -> bool, canon: &dyn Fn(&'b Batch) -> Option<std::borrow::Cow<'b, Batch>>) -> Option<String> {
+/// `canon(k)`: batch `all[k]` as overlaps are judged (`Journal::canonical`); a batch that cannot be
+/// put in that form overlaps every other (never a guess that nothing is in the way).
+fn blocked<'c>(all: &[Batch], pos: usize, live: &dyn Fn(&str) -> bool, canon: &dyn Fn(usize) -> Option<std::borrow::Cow<'c, Batch>>) -> Option<String> {
     let b = &all[pos];
     let given_up = b.given_up_count();
     // A batch with items given up on says so, never "Already undone" or "Nothing of it is left to
@@ -1636,9 +1734,9 @@ fn blocked<'b>(all: &'b [Batch], pos: usize, live: &dyn Fn(&str) -> bool, canon:
     if !(0..b.items.len()).any(|i| b.to_undo(i)) {
         return Some(if given_up == 0 { "Nothing of it is left to undo".into() } else { given_up_why(given_up, false) });
     }
-    let mine = canon(b).map(|c| touched(&c));
-    for newer in all[..pos].iter().filter(|n| n.state != State::Undone) {
-        let theirs = canon(newer).map(|c| touched(&c));
+    let mine = canon(pos).map(|c| touched(&c));
+    for (k, newer) in all[..pos].iter().enumerate().filter(|(_, n)| n.state != State::Undone) {
+        let theirs = canon(k).map(|c| touched(&c));
         let touch = match (&mine, &theirs) {
             (Some(a), Some(t)) => overlaps(a, t),
             _ => true,
@@ -1708,6 +1806,11 @@ fn undone_count(b: &Batch) -> usize {
 pub fn summaries(j: &Journal) -> Vec<Summary> {
     // Over every batch, so an unfinished newer one blocks what it touched.
     let all: Vec<Batch> = j.all();
+    // Each batch put in canonical form at most once for all the comparisons (the window's form
+    // walks its folders: window round 1).
+    let canon: Vec<std::cell::OnceCell<Option<std::borrow::Cow<Batch>>>> = all.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let cache = std::cell::RefCell::new(CanonCache::new());
+    let canon_of = |k: usize| canon[k].get_or_init(|| j.canonical_with(&all[k], &mut cache.borrow_mut())).as_ref().map(|c| std::borrow::Cow::Borrowed(c.as_ref()));
     (0..all.len())
         .filter(|&i| !all[i].unfinished())
         .map(|i| {
@@ -1736,7 +1839,7 @@ pub fn summaries(j: &Journal) -> Vec<Summary> {
                 given_up: b.given_up_count(),
                 given_up_at,
                 left: b.state != State::Undone && (0..b.items.len()).any(|k| b.to_undo(k)),
-                blocked: blocked(&all, i, &|id| j.live(id), &|b| j.canonical(b)),
+                blocked: blocked(&all, i, &|id| j.live(id), &canon_of),
             }
         })
         .collect()
@@ -1912,7 +2015,8 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
     let _claim = take(j, id, "Another VibeRename is undoing or recovering this rename right now", "This batch is no longer in the history", "Nothing was undone")?;
     let all = j.all();
     let Some(pos) = all.iter().position(|b| b.id == id) else { return Err("This batch is no longer in the history".into()) };
-    if let Some(why) = blocked(&all, pos, &|id| j.live(id), &|b| j.canonical(b)) {
+    let cache = std::cell::RefCell::new(CanonCache::new());
+    if let Some(why) = blocked(&all, pos, &|id| j.live(id), &|k| j.canonical_with(&all[k], &mut cache.borrow_mut())) {
         return Err(why);
     }
     let mut b = all[pos].clone();

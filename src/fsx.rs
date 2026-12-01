@@ -433,11 +433,12 @@ pub fn real_name(path: &Path) -> Option<String> {
 
 /// Not a Windows error: the journal's log could not be written, so no rename may follow.
 pub const NO_JOURNAL: u32 = 0xE000_0001;
-/// Not a Windows error: the command line's mover found something else at the item's name (another
-/// file id, size or time, or a link) and left it alone (src/cli.rs `HandleMover`; never the window's).
+/// Not a Windows error: the by-handle mover (src/cli.rs `HandleMover`: the command line's, and the
+/// window's since window round 1) found something else at the item's name (another file id, size or
+/// time, or a link) and left it alone.
 pub const NOT_THE_ITEM: u32 = 0xE000_0002;
-/// Not a Windows error: the command line's mover could not reach the item's folder as itself from
-/// the folders it holds (a link in its place, or no folder there), and left the item alone.
+/// Not a Windows error: the by-handle mover could not reach the item's folder as itself from the
+/// folders it holds (a link in its place), and left the item alone.
 pub const FOLDER_CHANGED: u32 = 0xE000_0003;
 
 /// Why a rename failed, in words for the result list.
