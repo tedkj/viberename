@@ -151,8 +151,6 @@ cargo build --release --locked
 
 The app is then at `target\release\viberename.exe` (`viberename.exe <folder or files>` opens with
 them), its command line at `target\release\viberename-cli.exe`.
-`vendor/` holds Slint's `i-slint-core` with one small repaint fix; `vendor/README.md` says
-what changed and why.
 
 ### Building the installer
 
