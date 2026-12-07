@@ -1,6 +1,6 @@
 [package]
 name = "viberename"
-version = "0.2.0-preview"
+version = "0.2.1-preview"
 description = "VibeRename: Renames many files at once, with a live preview before and an undo after, safe even through a crash."
 authors = ["Ted K. Johansen"]
 license = "AGPL-3.0-only"

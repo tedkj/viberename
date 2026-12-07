@@ -61,7 +61,7 @@ but the presets when the local data is.
 > VibeRename-cli.exe plan "C:\Photos\Trip" --steps "[{\"kind\":\"replace\",\"find\":\"IMG_\",\"with\":\"Trip-\"}]" --filter "*.jpg"
 {
   "app": "viberename",
-  "version": "0.2.0-preview",
+  "version": "0.2.1-preview",
   "contract": 2,
   "elevated": false,
   "command": "plan",
@@ -138,7 +138,7 @@ certificate's name): right-click the file, Properties › Digital Signatures. Co
 installer's SHA-256 with the one on the release page:
 
 ```powershell
-Get-FileHash .\VibeRename_0.2.0-preview_x64-setup.exe
+Get-FileHash .\VibeRename_0.2.1-preview_x64-setup.exe
 ```
 
 ## Building from source
