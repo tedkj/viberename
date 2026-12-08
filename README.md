@@ -110,30 +110,50 @@ but the presets when the local data is.
 The output above is from a real run, with the folder's path shortened to `C:\Photos\Trip` and the
 user folder to `C:\Users\you`.
 
-The command line never opens a window or a dialog, never asks for admin rights, never goes online
-and never changes the window's settings. A batch renamed from the command line can be undone in
-the window's History, and the other way round.
+The command line never opens a window or a dialog, never asks for admin rights and never goes
+online. Of the window's settings it changes only the presets, when you ask it to with
+`presets save` or `presets delete`. A batch renamed from the command line can be undone in the
+window's History, and the other way round.
+
+A background run (`start apply`) leaves the terminal's job when the job allows it, so it keeps
+running after the terminal closes. `stop <run id>` ends it. With `--out <file> --overwrite`, the
+old file is gone once the run starts.
+
+`cli_guard.rs`, `cli_core.rs` and `cli_runs.rs` in `src/` are the same files in every VibeWare app,
+byte for byte. Not every app uses every part of them.
 
 ## What it touches on your PC
 
 - **Admin rights:** not needed.
 - **Keeps:** settings in `%APPDATA%\com.tedkj.viberename` and an undo journal of the last 20
-  renames in `%LOCALAPPDATA%\com.tedkj.viberename` (with the command line's plans, for 30 days).
+  renames in `%LOCALAPPDATA%\com.tedkj.viberename` (with the command line's plans, for 30 days,
+  and its background runs).
 - The installer puts `VibeRename.exe` and `VibeRename-cli.exe` (the command line) in
   `%LOCALAPPDATA%\Programs\VibeRename` by default, and adds a Start menu entry and an entry in Explorer's
   Send to menu, so selected files (or a folder) open straight in VibeRename. Uninstalling removes
-  all of it.
+  both exes, the uninstaller, the licence files, both shortcuts, the install folder when nothing
+  else is left in it, and the Installed apps entry
+  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\VibeRename`). It leaves the settings
+  and presets in `%APPDATA%\com.tedkj.viberename`, and the undo journal, plans and runs in
+  `%LOCALAPPDATA%\com.tedkj.viberename`, so a reinstall finds them. Delete those
+  folders yourself to remove everything.
 
 ## What it connects to
 
 Nothing, except getvibeware.com when you press About's "Check this install". Your file names never
 leave the PC: no accounts, no tracking.
 
+"Check this install" fetches only the signed release list. Its check of the files' signatures
+stays offline, so it does not ask whether the signing certificate was revoked. It compares each
+file with the signed release list instead. An old copy of that list can hide that a newer version
+exists. It cannot make a changed file pass.
+
 ## Download
 
 Get the installer from [Releases](https://github.com/tedkj/viberename/releases) or from
 [getvibeware.com](https://getvibeware.com). It installs for your user only, without admin rights.
-The installer and the app are code signed by "Open Source Developer Ted Kenneth Johansen" (the
+The installer, the uninstaller, `VibeRename.exe` and `VibeRename-cli.exe` are code signed by
+"Open Source Developer Ted Kenneth Johansen" (the
 certificate's name): right-click the file, Properties › Digital Signatures. Compare the
 installer's SHA-256 with the one on the release page:
 
@@ -141,9 +161,13 @@ installer's SHA-256 with the one on the release page:
 Get-FileHash .\VibeRename_0.2.2-preview_x64-setup.exe
 ```
 
+Builds are not reproducible yet. The hash and the signature show that your download is the
+published file. They do not show that it was built from this source.
+
 ## Building from source
 
-You need a current stable Rust toolchain on Windows (the MSVC target).
+You need Rust on Windows (the MSVC target). `rust-toolchain.toml` pins Rust 1.99.1, and rustup
+picks it up by itself.
 
 ```sh
 cargo build --release --locked
@@ -151,6 +175,13 @@ cargo build --release --locked
 
 The app is then at `target\release\viberename.exe` (`viberename.exe <folder or files>` opens with
 them), its command line at `target\release\viberename-cli.exe`.
+
+The test suites are kept out of this repository. Comments in the code that name a file under
+`tests/` refer to them. Short codes in comments, such as RAB-3, and mentions of SPEC or DECISIONS
+point to the author's own notes, which are not published.
+
+`cargo audit` reports 0 vulnerabilities, and a handful of "unmaintained" notices for crates that
+the UI toolkit (Slint) pulls in. Those have no fixed version upstream yet.
 
 ### Building the installer
 
