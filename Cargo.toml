@@ -47,6 +47,10 @@ serde_json = "1"
 # About's install check: the release list's minisign signature (VibeFTP's updater uses the same
 # crate and key). No dependencies of its own.
 minisign-verify = "0.3"
+# The command line's shared plumbing (cli_core, cli_guard, cli_runs): one library for every
+# VibeWare app. A path while the library is unpublished; a pinned commit of its repository
+# from the first release that uses it.
+vibeware-cli = { path = "../vibeware-cli" }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -70,14 +74,6 @@ windows-sys = { version = "0.101", features = [
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
-    # The command line's shared path guard (src/cli_guard.rs, from VibeSpace): `elevated()`
-    # (OpenProcessToken), the logon session's connection table (NetUseEnum), and files made inside
-    # a folder held open (NtCreateFile, the move by handle).
-    "Win32_System_Threading",
-    "Win32_System_IO",
-    "Win32_NetworkManagement_NetManagement",
-    "Wdk_Foundation",
-    "Wdk_Storage_FileSystem",
 ] }
 # The Replace step's regular expressions (the spec asks for Rust's own syntax). The version in
 # VibeFTP's audited lock.

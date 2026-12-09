@@ -119,8 +119,8 @@ A background run (`start apply`) leaves the terminal's job when the job allows i
 running after the terminal closes. `stop <run id>` ends it. With `--out <file> --overwrite`, the
 old file is gone once the run starts.
 
-`cli_guard.rs`, `cli_core.rs` and `cli_runs.rs` in `src/` are the same files in every VibeWare app,
-byte for byte. Not every app uses every part of them.
+The command line's shared plumbing (`cli_guard`, `cli_core` and `cli_runs`) is the
+`vibeware-cli` library, the same for every VibeWare app. Not every app uses every part of it.
 
 ## What it touches on your PC
 

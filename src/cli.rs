@@ -2,9 +2,9 @@
 //! (the VibeWare command-line contract, version 2). The console exe (src/cli_main.rs) hands over
 //! the arguments and the real services (`Env`) and exits with the code `run` gives back. This file
 //! is VibeRename's command table (`APP`), its commands' bodies and its own sentences; the family's
-//! core (src/cli_core.rs) parses the line against the table, makes `help` from it, checks and
-//! writes `--out` through the guard, prints the one document and answers a panic. The tests drive
-//! it through `execute` with a scratch folder and fake movers.
+//! core (the vibeware-cli library's `cli_core`) parses the line against the table, makes `help`
+//! from it, checks and writes `--out` through the guard, prints the one document and answers a
+//! panic. The tests drive it through `execute` with a scratch folder and fake movers.
 //!
 //! What it never does: no window, dialog or tray, no elevation, no network of its own; of the
 //! window's settings (prefs.json) only the presets are written (`presets save` / `delete`, under
@@ -182,7 +182,7 @@ fn cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_default()
 }
 
-// ---------- the command table (src/cli_core.rs: the parser, help, the document, --out) ----------
+// ---------- the command table (the vibeware-cli library's `cli_core`: the parser, help, the document, --out) ----------
 //
 // VibeRename's command line is this table, its commands' bodies and its own sentences. The family's
 // shared core parses exactly what the table declares, generates `help` from it, checks and writes
@@ -686,7 +686,7 @@ fn limit(p: &core::Parsed, default: usize) -> usize {
     p.number("--limit").map_or(default, |n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
-// ---------- paths: every path goes through the family's guard (src/cli_guard.rs) ----------
+// ---------- paths: every path goes through the family's guard (the vibeware-cli library's `cli_guard`) ----------
 //
 // A path the caller names (plan's paths, --exclude, --steps @file) is made a `cli_guard::Checked`
 // by `check_path` (F13: the text alone, before anything opens it) before anything opens or
@@ -3788,7 +3788,7 @@ fn presets_list(env: &Env) -> Result<Doc, Doc> {
     Ok(Doc::ok(o! { "summary": format!("{} presets are saved in the window.", rows.len()), "presets": rows }))
 }
 
-// ---------- background applies: `start apply` on the family's run module (src/cli_runs.rs) ----------
+// ---------- background applies: `start apply` on the family's run module (the vibeware-cli library's `cli_runs`) ----------
 
 /// The internal command a detached copy is started with (never in help).
 pub const CHILD: &str = "_detached";
