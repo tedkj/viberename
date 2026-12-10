@@ -127,7 +127,13 @@ The command line's shared plumbing (`cli_guard`, `cli_core` and `cli_runs`) is t
 - **Admin rights:** not needed.
 - **Keeps:** settings in `%APPDATA%\com.tedkj.viberename` and an undo journal of the last 20
   renames in `%LOCALAPPDATA%\com.tedkj.viberename` (with the command line's plans, for 30 days,
-  and its background runs).
+  and its background runs). Run from a USB stick (or with a file named `portable` next to the
+  exe) it keeps all of that in `VibeRename-data` beside the exe instead, and a last folder on the
+  stick follows the stick to another drive letter. VibeRename itself then writes nothing to the PC's
+  profile or registry, but Windows still records that a program ran (Prefetch, recent-programs
+  lists). Undo stops safely, renaming nothing, when the renamed files are not where it left them
+  (on another PC, or on the stick under another letter).
+  On a stick that cannot be written, nothing can be renamed, because Undo needs its journal there.
 - The installer puts `VibeRename.exe` and `VibeRename-cli.exe` (the command line) in
   `%LOCALAPPDATA%\Programs\VibeRename` by default, and adds a Start menu entry and an entry in Explorer's
   Send to menu, so selected files (or a folder) open straight in VibeRename. Uninstalling removes
@@ -136,7 +142,8 @@ The command line's shared plumbing (`cli_guard`, `cli_core` and `cli_runs`) is t
   (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\VibeRename`). It leaves the settings
   and presets in `%APPDATA%\com.tedkj.viberename`, and the undo journal, plans and runs in
   `%LOCALAPPDATA%\com.tedkj.viberename`, so a reinstall finds them. Delete those
-  folders yourself to remove everything.
+  folders yourself to remove everything. A `VibeRename-data` folder beside the exe stays too, and the
+  uninstaller says where it is.
 
 ## What it connects to
 
@@ -160,6 +167,11 @@ installer's SHA-256 with the one on the release page:
 ```powershell
 Get-FileHash .\VibeRename_0.2.4_x64-setup.exe
 ```
+
+There is a portable copy too, `VibeRename_<version>_x64-portable.zip`, on the same release page:
+the same two signed exes with a file named `portable` beside them, and no installer. Unzip it
+anywhere and start `VibeRename.exe`; it keeps what it saves in `VibeRename-data` next to the exe.
+It adds no Start menu or Send to entry. Its SHA-256 is in `SHA256SUMS.txt` as well.
 
 Builds are not reproducible yet. The hash and the signature show that your download is the
 published file. They do not show that it was built from this source.

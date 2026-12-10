@@ -58,6 +58,9 @@ pub struct Store<T> {
     not_ours: Arc<AtomicBool>,
     /// `not_ours` was told (once, until a write goes through again).
     not_ours_told: Arc<AtomicBool>,
+    /// A portable copy whose folder cannot be written: the file is read at start, never written;
+    /// the changes go onto this window's prefs in memory only.
+    memory_only: bool,
 }
 
 /// The window's words for a read-only file planted at the settings' lock name (the family's
@@ -78,6 +81,7 @@ impl<T> Clone for Store<T> {
             locked: self.locked,
             not_ours: self.not_ours.clone(),
             not_ours_told: self.not_ours_told.clone(),
+            memory_only: self.memory_only,
         }
     }
 }
@@ -151,7 +155,18 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
             locked: false,
             not_ours: Default::default(),
             not_ours_told: Default::default(),
+            memory_only: false,
         }
+    }
+
+    /// A store that reads the saved prefs and never writes (a portable copy on a stick that cannot
+    /// be written): the window works on, and its changes last until it closes.
+    pub fn memory_only(path: PathBuf) -> Store<T> {
+        Store { memory_only: true, ..Store::new(path) }
+    }
+
+    pub fn is_memory_only(&self) -> bool {
+        self.memory_only
     }
 
     /// This store's writes take the file's lock (`store_lock::for_window`): a file the command
@@ -234,6 +249,21 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
         let n = lock(&self.changes).len();
         if n == 0 {
             return;
+        }
+        if self.memory_only {
+            let todo: Vec<Change<T>> = lock(&self.changes).drain(..n).collect();
+            let mut own = lock(&self.own);
+            for f in &todo {
+                f(&mut own);
+            }
+            return;
+        }
+        // A fresh portable copy has no `VibeRename-data` yet, and the lock is made only in a
+        // folder whose parent is there: that one folder is made first (in a profile it is there).
+        if self.locked
+            && let Some(up) = self.path.parent().and_then(Path::parent)
+        {
+            let _ = std::fs::create_dir(up);
         }
         // A writable file planted at the lock's name is cleared by `for_window` itself.
         let _held = if self.locked {

@@ -84,6 +84,12 @@ pub struct Env<'a> {
     pub config: PathBuf,
     /// %LOCALAPPDATA%\com.tedkj.viberename: the journal (shared with the window) and the plans.
     pub local_data: PathBuf,
+    /// A portable copy's exe folder, where `VibeRename-data` is made right before the first write
+    /// (`make_data_root`); None for an installed copy.
+    pub portable: Option<PathBuf>,
+    /// The other place the window's folders could be (an installed copy's for a portable one, and
+    /// the other way round): own folders too, which no output and no rename may go into.
+    pub also: Vec<PathBuf>,
     /// What the companion's own mover (`HandleMover`: every rename by handle, relative to folders it
     /// holds) tells around each rename: nothing in the exe (`NoHook`); tests play a locked file, a
     /// kill or a folder swapped mid-run through it. There is no other way to rename here.
@@ -541,7 +547,7 @@ pub fn execute(args: &[OsString], env: &mut Env) -> (String, i32) {
     // protected list (which opens what it holds; the system folders too unless the token clearly
     // is not elevated), an output inside one refused by its text (core's `off_pc_refusal`), and a
     // command that needs one refused (`profile_off_pc`, `needs_off_pc`).
-    let (protected, off_pc) = guard::protected_on_pc(&[env.config.clone(), env.local_data.clone()], elevated != Some(false));
+    let (protected, off_pc) = guard::protected_on_pc(&own_all(env), elevated != Some(false));
     let config_off = off_pc.contains(&env.config);
     let local_off = off_pc.contains(&env.local_data);
     // The servers a share path may name on this line: the person's (a mapped drive letter; the
@@ -552,7 +558,7 @@ pub fn execute(args: &[OsString], env: &mut Env) -> (String, i32) {
     if let Some(refused) = core::off_pc_refusal(&APP, args, &world, &off_pc) {
         return refused;
     }
-    let mut call_env = Env { config: env.config.clone(), local_data: env.local_data.clone(), hook: &mut *env.hook, places: &places, probe, spawn: env.spawn, alive: env.alive, halt: env.halt };
+    let mut call_env = Env { config: env.config.clone(), local_data: env.local_data.clone(), portable: env.portable.clone(), also: env.also.clone(), hook: &mut *env.hook, places: &places, probe, spawn: env.spawn, alive: env.alive, halt: env.halt };
     core::execute(&APP, args, &world, prepare, |(), call| {
         if needs_off_pc(call.parsed(), config_off, local_off) {
             return core::Outcome::fail(profile_off_pc());
@@ -698,13 +704,34 @@ fn limit(p: &core::Parsed, default: usize) -> usize {
 /// The app's own folders (`config`, `local_data`) that are on this PC: the ones the file system
 /// is asked about (`cli_guard::inside`, `contains` and `Protected` open them).
 fn own(env: &Env) -> Vec<PathBuf> {
-    guard::split_on_pc(&[env.config.clone(), env.local_data.clone()]).0
+    guard::split_on_pc(&own_all(env)).0
+}
+
+/// The folders in use and the other place's (`also`): all of them the app's own.
+fn own_all(env: &Env) -> Vec<PathBuf> {
+    [env.config.clone(), env.local_data.clone()].into_iter().chain(env.also.iter().cloned()).collect()
+}
+
+/// A portable copy's `VibeRename-data` beside the exe, made right before the first write: the
+/// shared library makes the data folder and the parts below it, not the one above it. One that is
+/// a link (a junction or a symbolic link) is refused: the library would go through a junction
+/// there, and anyone holding the stick could send the writes elsewhere.
+fn make_data_root(env: &Env) -> Result<(), Doc> {
+    let Some(dir) = &env.portable else { return Ok(()) };
+    let root = dir.join(crate::portable::DATA);
+    if let Err(e) = crate::portable::make_data_root(dir) {
+        return Err(Doc::fail("io", format!("VibeRename-data beside the exe could not be made ({}), so nothing was done.", core::os_words(&e))).also("path", path_j(&root)));
+    }
+    if crate::portable::data_root_is_link(dir) {
+        return Err(Doc::fail("refused", "VibeRename-data beside the exe leads elsewhere through a link, which the command line never follows, so nothing was done.".into()).also("state", "link").also("path", path_j(&root)));
+    }
+    Ok(())
 }
 
 /// The app's own folders kept off this PC (a profile on a server): never opened, so judged by
 /// their text alone (`cli_guard::inside_by_text`).
 fn own_off_pc(env: &Env) -> Vec<PathBuf> {
-    guard::split_on_pc(&[env.config.clone(), env.local_data.clone()]).1
+    guard::split_on_pc(&own_all(env)).1
 }
 
 /// A checked path as the engine, the window and the documents keep paths (`C:\x`,
@@ -816,6 +843,9 @@ fn at_words(e: &AtError) -> String {
 /// The plans folder (`<local data>\plans`) held as itself: made when `make` (a plan is saved),
 /// else None when it is not there.
 fn plans_folder(env: &Env, make: bool) -> Result<Option<OwnFolder>, Doc> {
+    if make {
+        make_data_root(env)?;
+    }
     match guard::own_folder(&env.local_data, &["plans"], make) {
         Ok(f) => Ok(Some(f)),
         Err(WalkRefusal::Missing { .. }) if !make => Ok(None),
@@ -829,6 +859,9 @@ fn plans_folder(env: &Env, make: bool) -> Result<Option<OwnFolder>, Doc> {
 /// is not there, a journal with nothing in it.
 fn journal(env: &Env, make: bool) -> Result<Journal, Doc> {
     let dir = env.local_data.join("journal");
+    if make {
+        make_data_root(env)?;
+    }
     match guard::own_folder(&env.local_data, &["journal"], make) {
         Ok(f) => {
             // A writer's own temporary file left by a companion killed mid-save, a day old: only
@@ -3742,6 +3775,7 @@ fn prefs_update<T>(env: &Env, change: impl FnOnce(&mut Vec<crate::Preset>) -> Re
     use crate::store_lock::Refused as R;
     let path = env.config.join("prefs.json");
     let at = path_j(&path);
+    make_data_root(env)?;
     crate::store_lock::update_locked::<Prefs, T, Doc>(&path, crate::store_lock::COMPANION_WAIT, PREFS_CAP, |p| change(&mut p.presets)).map_err(|e| match e {
         R::Declined(d) => d,
         R::Busy => Doc::fail("busy", "VibeRename's settings file (prefs.json) was being written for 5 s, so nothing was changed.".into()).also("state", "settings_busy").also("path", at),
@@ -4112,6 +4146,7 @@ fn start_cmd(p: &core::Parsed, call: &core::Call, env: &mut Env) -> Result<Doc, 
     // The plan read now as apply reads it: an id that is none, a plan gone, not ready or applied
     // already is answered here, before a copy starts (the copy asks again, `detached`).
     let plan = plan_usable(env, &p.args[0].to_string_lossy())?;
+    make_data_root(env)?;
     let cfg = runs_config(env);
     let host = RunHost { env, call };
     let id_plan = plan.id.clone();

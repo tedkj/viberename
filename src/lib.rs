@@ -13,6 +13,7 @@ pub mod fsx;
 pub mod host;
 pub mod names;
 pub mod plan;
+pub mod portable;
 pub mod prefs;
 pub mod preview;
 pub mod rules;

@@ -352,7 +352,9 @@ SectionEnd
   ${EndIf}
 !macroend
 ; Settings (%APPDATA%\com.tedkj.viberename) and local state (%LOCALAPPDATA%\com.tedkj.viberename)
-; stay: a reinstall finds them where they were.
+; stay: a reinstall finds them where they were. An install on a removable disk, or one with a file
+; named `portable` beside it, runs portable (portable.rs), so its data is in ${NAME}-data beside
+; the exe: it stays too, and the uninstaller says where.
 Section "Uninstall"
   ; Both exes, and any old copy of either a long run still holds, are taken first: if one is in
   ; use, the uninstall stops here, says which, and has removed nothing.
@@ -412,4 +414,8 @@ Section "Uninstall"
   Delete "$SENDTO\${NAME}.lnk"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ${If} ${FileExists} "$INSTDIR\${NAME}-data\*.*"
+    DetailPrint "Your settings and undo journal were kept in $INSTDIR\${NAME}-data."
+    MessageBox MB_OK|MB_ICONINFORMATION "${NAME} is uninstalled. Your settings and undo journal were kept in $INSTDIR\${NAME}-data. Delete that folder if you don't need them any more." /SD IDOK
+  ${EndIf}
 SectionEnd

@@ -5,6 +5,7 @@
 
 use crate::apply::{self, Journal, Report, Summary};
 use crate::check::{Dot, Fetched, Local, Release, Rows};
+use crate::portable::Mode;
 use crate::preview::{Job, Preview, Status, Worker};
 use crate::rules::{self, At, CaseMode, Compiled, DateSource, ExtMode, Place, RemoveMode, Rule, Scope, Spaces, Step};
 use crate::scan::{self, Listing, Source, SortKey, ViewOpts, What};
@@ -39,6 +40,12 @@ pub struct Deps {
     pub fetch: Fetcher<str, Fetched>,
     /// What the check holds the list to: the app, its version, the list's key, the code signer.
     pub release: Release,
+    /// The drive letter of the exe's final path (None on a share): a portable copy keeps the
+    /// last folder on that drive as `?:\...`, so it follows the stick to another letter.
+    pub exe_drive: Option<char>,
+    /// Installed, or portable (settings beside the exe, or in memory on a stick that cannot be
+    /// written).
+    pub mode: Mode,
 }
 
 /// A blocking call the check's worker makes.
@@ -249,7 +256,12 @@ pub struct App {
     release: Release,
     check_rows: Rc<VecModel<CheckRow>>,
     check_timer: Timer,
+    exe_drive: Option<char>,
+    mode: Mode,
 }
+
+/// What Windows records of any program it runs: said where portable mode is (the chip's tip).
+const PORTABLE_TRACE: &str = "Nothing goes to this PC's profile or registry, but Windows still records that a program ran (Prefetch, recent-programs lists).";
 
 fn key_is(text: &str, k: Key) -> bool {
     let c: char = k.into();
@@ -532,12 +544,26 @@ impl App {
             release: deps.release,
             check_rows: Rc::new(VecModel::default()),
             check_timer: Timer::default(),
+            exe_drive: deps.exe_drive,
+            mode: deps.mode,
         });
         ui.set_check_rows(ModelRc::from(app.check_rows.clone()));
         app.show_rows(&Rows::idle());
-        // VibeRename has no portable mode: it is the installed app.
         let bits = if cfg!(target_pointer_width = "64") { "64-bit" } else { "32-bit" };
-        ui.set_about_line(format!("version {} · {bits} · installed for you", crate::VERSION).into());
+        let how = if app.mode.portable() { "portable" } else { "installed for you" };
+        ui.set_about_line(format!("version {} · {bits} · {how}", crate::VERSION).into());
+        // The Portable chip and its tip: where the settings and the journal are, and what Windows
+        // still records.
+        ui.set_portable(app.mode.portable());
+        let data = app.mode.dir().map(|d| d.join(crate::portable::DATA).to_string_lossy().into_owned()).unwrap_or_default();
+        ui.set_portable_tip(
+            match &app.mode {
+                Mode::Portable { .. } => format!("Settings and the undo journal are kept in {data}. {PORTABLE_TRACE}"),
+                Mode::ReadOnly { .. } => format!("{data} cannot be written: settings are kept until VibeRename closes, and nothing can be renamed, because Undo needs its journal there. {PORTABLE_TRACE}"),
+                Mode::Installed => String::new(),
+            }
+            .into(),
+        );
         app.wire(ui);
         app
     }
@@ -553,14 +579,14 @@ impl App {
     pub fn boot(self: &Rc<Self>) {
         let (folder, subfolders) = {
             let st = self.st.borrow();
-            (st.prefs.folder.clone(), st.prefs.subfolders)
+            (st.prefs.folder.as_deref().and_then(|f| self.resolve_folder(f)), st.prefs.subfolders)
         };
         self.push_steps(true);
         self.push_presets();
         self.push_view();
         // Read on a worker like any load (a share that does not answer would freeze the start).
-        if let Some(f) = folder.filter(|f| !f.is_empty()) {
-            self.load(Source::Folder { path: PathBuf::from(f), subfolders });
+        if let Some(f) = folder.filter(|f| !f.as_os_str().is_empty()) {
+            self.load(Source::Folder { path: f, subfolders });
             let mut st = self.st.borrow_mut();
             st.quiet_seq = st.load_seq;
         }
@@ -580,6 +606,19 @@ impl App {
         } else if self.store.blind() {
             self.toast("prefs.json could not be read just now: the settings show their defaults, and your changes go into it once it can be read", ToastKind::Error);
         }
+        if matches!(self.mode, Mode::ReadOnly { .. }) {
+            self.toast("Portable, read-only: settings will not be kept, and nothing can be renamed.", ToastKind::Info);
+        }
+    }
+
+    /// The last folder as prefs keep it: a portable copy keeps one on its own drive as `?:\...`.
+    fn keep_folder(&self, f: &str) -> String {
+        if self.mode.portable() { crate::portable::keep_root(f, self.exe_drive) } else { f.to_string() }
+    }
+
+    /// A kept folder as a path: `?:\...` on the exe's drive now (None when it has no letter).
+    fn resolve_folder(&self, kept: &str) -> Option<PathBuf> {
+        if self.mode.portable() { crate::portable::resolve_root(kept, self.exe_drive) } else { Some(PathBuf::from(kept)) }
     }
 
     /// Items handed over on the command line or dropped on the window: one folder opens it,
@@ -838,7 +877,7 @@ impl App {
                     st.load_error.clear();
                     // "The last folder" is one that was read (not a typo), as an absolute path.
                     if let Some(Source::Folder { path, .. }) = &st.source {
-                        st.prefs.folder = Some(fsx::normalize(path).display().to_string());
+                        st.prefs.folder = Some(self.keep_folder(&fsx::normalize(path).display().to_string()));
                         remember = true;
                     }
                 }
@@ -1956,6 +1995,9 @@ impl App {
                 left = parts.join(" · ");
             }
         }
+        if self.mode.portable() && !left.is_empty() {
+            left = format!("Portable · {left}");
+        }
         ui.set_status_left(shown(&left).into());
         ui.set_status_warn(warn);
         drop(v);
@@ -2160,7 +2202,9 @@ impl App {
         self.st.borrow_mut().check_rx = Some(rx);
         ui.set_checking(true);
         let (inspect, fetch, release) = (self.inspect.clone(), self.fetch.clone(), self.release.clone());
-        let installed = true;
+        // Installed: the uninstaller and the command line are checked too. A portable copy has
+        // no uninstaller: its exe alone.
+        let installed = !self.mode.portable();
         std::thread::spawn(move || {
             let local = inspect(&installed);
             // The exe updated or replaced under this one while it ran: nothing to compare.

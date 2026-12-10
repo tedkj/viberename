@@ -21,16 +21,28 @@ fn main() {
         use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
         SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
-    #[allow(unused_mut)]
+    // The app's own folders, as the window takes them: the profile's, or a portable copy's beside
+    // the exe (a `portable` file there, or a removable disk, decided from the exe's final path
+    // without writing a probe file, which the window's check does).
+    let exe = viberename::portable::final_path(&std::env::current_exe().unwrap_or_default());
     // Named without Windows checking the folders (that check would open a profile kept on a
     // server); src/cli.rs judges their text before anything opens them.
-    let mut paths = viberename::host::paths_unverified();
+    let installed = viberename::host::paths_unverified();
+    let beside = exe.parent().map(viberename::portable::paths);
+    // The other place the window's folders could be is the app's own too (`also`).
+    #[allow(unused_mut)]
+    let (mut paths, mut portable, mut also) = match viberename::portable::portable_dir(&exe) {
+        Some(d) => (viberename::portable::paths(&d), Some(d), vec![installed.config, installed.local_data]),
+        None => (installed, None, beside.map(|b| vec![b.config, b.local_data]).unwrap_or_default()),
+    };
     // Live checks keep the app's settings, journal and plans in a folder of their own, as the
-    // window's exe does (dev-hooks builds only).
+    // window's exe does (dev-hooks builds only). It wins over portable.
     #[cfg(feature = "dev-hooks")]
     if let Some(home) = std::env::var_os("VIBERENAME_DEV_HOME").map(std::path::PathBuf::from) {
         paths.config = home.join("config");
         paths.local_data = home.join("local");
+        portable = None;
+        also = Vec::new();
     }
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let code = {
@@ -41,6 +53,8 @@ fn main() {
         let mut env = viberename::cli::Env {
             config: paths.config,
             local_data: paths.local_data,
+            portable,
+            also,
             hook: &mut viberename::cli::NoHook,
             places: &places,
             probe: &viberename::cli_guard::probe,

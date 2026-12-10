@@ -1,5 +1,7 @@
 # Build the release exes (the window and the command line, VibeRename-cli.exe) and their installer:
-# target\release\bundle\VibeRename_<version>_x64-setup.exe. Never with dev hooks.
+# target\release\bundle\VibeRename_<version>_x64-setup.exe,
+# and a portable zip beside it: target\release\bundle\VibeRename_<version>_x64-portable.zip.
+# Never with dev hooks.
 #   build.ps1 [-Sign | -TestSign] [-SignConfig <sign.json>]
 # -Sign signs both exes, the uninstaller and the installer with the Certum certificate (sign.ps1;
 # SimplySign Desktop connected); off by
@@ -160,3 +162,19 @@ try {
 }
 
 "{0}  {1:N0} bytes" -f $out, (Get-Item $out).Length
+
+# The portable copy: the same two exes (signed, with -Sign) with the licence, the notices and a file
+# named `portable`, zipped. Unzipped anywhere, VibeRename keeps what it saves in VibeRename-data beside
+# the exe.
+$zip = "$bundle\VibeRename_${version}_x64-portable.zip"
+$stage = "$bundle\portable"
+if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+New-Item -ItemType Directory -Force $stage | Out-Null
+Copy-Item -LiteralPath $exe, $cliExe -Destination $stage
+Copy-Item -LiteralPath "$root\LICENSE" -Destination "$stage\LICENSE.txt"
+Copy-Item -LiteralPath $notices -Destination "$stage\THIRD-PARTY-NOTICES.txt"
+Set-Content -LiteralPath "$stage\portable" -Encoding ascii -Value "This file makes VibeRename portable: with it beside the exe, VibeRename keeps what it saves in the VibeRename-data folder next to the exe, not in your Windows profile. Delete this file to use the profile."
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
+Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+Remove-Item -LiteralPath $stage -Recurse -Force
+"{0}  {1:N0} bytes" -f $zip, (Get-Item $zip).Length

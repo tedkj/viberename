@@ -32,8 +32,9 @@ fn hwnd_of(w: &slint::winit_030::winit::window::Window) -> Option<isize> {
 
 fn main() -> Result<(), slint::PlatformError> {
     // DLL hardening, first of all: every DLL loaded from here on comes from
-    // System32, never from the exe's own folder (the per-user install folder, which the user's
-    // own programs can write). The static imports are covered by the link flag
+    // System32, never from the exe's own folder (a USB stick's, which anyone holding it can write,
+    // or the per-user install folder, which the user's own programs can write). The static imports
+    // are covered by the link flag
     // /DEPENDENTLOADFLAG:0x800 (build.rs).
     // SAFETY: a process-wide setting with a valid flag; nothing has been loaded by name yet.
     unsafe {
@@ -60,20 +61,31 @@ fn main() -> Result<(), slint::PlatformError> {
     if args.iter().any(|a| a.as_os_str().as_encoded_bytes().starts_with(b"--")) {
         std::process::exit(2);
     }
+    // Portable (a `portable` file beside the exe, or a removable disk) is decided before any
+    // prefs are read, from the exe's final path.
+    let exe = viberename::portable::final_path(&std::env::current_exe().unwrap_or_default());
     #[allow(unused_mut)]
-    let mut paths = viberename::host::paths();
+    let mut mode = viberename::portable::detect(&exe);
+    #[allow(unused_mut)]
+    let mut paths = match &mode {
+        viberename::portable::Mode::Installed => viberename::host::paths(),
+        viberename::portable::Mode::Portable { dir } | viberename::portable::Mode::ReadOnly { dir } => viberename::portable::paths(dir),
+    };
     // Measurements and live checks keep the app's settings and journal in a folder of their own.
+    // It wins over portable.
     #[cfg(feature = "dev-hooks")]
     if let Some(home) = std::env::var_os("VIBERENAME_DEV_HOME").map(PathBuf::from) {
         paths.config = home.join("config");
         paths.local_data = home.join("local");
+        mode = viberename::portable::Mode::Installed;
     }
     // The probe hands back the value it was asked about, and `main` goes on with that one only: the
     // old binding is gone (`dev_probe`).
     #[cfg(feature = "dev-hooks")]
     let paths = dev_probe(paths);
     // Locked: the command line writes presets into the same file (`presets save` / `delete`).
-    let prefs = viberename::prefs::Store::new(paths.config.join("prefs.json")).locked();
+    // A portable copy whose folder cannot be written reads its saved settings and writes nothing.
+    let prefs = if matches!(mode, viberename::portable::Mode::ReadOnly { .. }) { viberename::prefs::Store::memory_only(paths.config.join("prefs.json")) } else { viberename::prefs::Store::new(paths.config.join("prefs.json")).locked() };
     let ui = viberename::window(prefs.clone())?;
     // The one place that names the real release-list fetcher (tests/pe.rs checks it): every test
     // hands the controller a fake, so no test goes online. This exe's unit-test build has no
@@ -117,6 +129,8 @@ fn main() -> Result<(), slint::PlatformError> {
         inspect: Arc::new(move |installed: &bool| viberename::trust::inspect_from(started, &viberename::trust::own_exe(), *installed)),
         fetch,
         release: viberename::check::Release::this(),
+        exe_drive: viberename::portable::drive_of(&exe),
+        mode,
     };
     let app = App::new(&ui, deps);
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));

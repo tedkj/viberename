@@ -1,6 +1,6 @@
 // VibeRename's main window. Layout and drawing only; every decision is made in Rust.
 
-import { Theme, Type, Icons, Icon, Chamfer, IconButton, Button, ButtonKind, Checkbox, Field, TipLayer, Toast, ToastKind } from "@vibeware";
+import { Theme, Type, Icons, Icon, Chamfer, IconButton, Button, ButtonKind, Checkbox, Field, TipLayer, TipArea, Toast, ToastKind } from "@vibeware";
 import { Brand, AboutDialog, CheckRow } from "brand.slint";
 import { StepRow, PreviewRow, HistoryRow } from "types.slint";
 import { AppIcons } from "parts.slint";
@@ -17,6 +17,36 @@ export struct ToastItem {
     action: string,
     // What Copy copies when it is more than the text (a list of failures).
     detail: string,
+}
+
+// "Portable": the copy runs from a stick, settings beside the exe (VibeRepos').
+component Badge inherits Rectangle {
+    in property <string> text;
+    in property <string> tooltip;
+    height: 22px;
+    width: lay.preferred-width;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    accessible-description: root.tooltip;
+    Chamfer {
+        width: 100%;
+        height: 100%;
+        stroke: Theme.line-strong;
+        cut: 5px;
+    }
+    lay := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            font-family: Type.mono;
+            font-size: Type.small;
+            color: Theme.ink-2;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    TipArea { tooltip: root.tooltip; }
 }
 
 export component AppWindow inherits Window {
@@ -37,6 +67,9 @@ export component AppWindow inherits Window {
     in property <bool> status-warn;
     in property <[ToastItem]> toasts;
     in-out property <bool> about-open;
+    // A portable copy: the chip beside Theme, and its tip (the controller's words).
+    in property <bool> portable;
+    in property <string> portable-tip;
 
     // The source.
     in property <string> folder;
@@ -259,6 +292,10 @@ export component AppWindow inherits Window {
                                 root.open-options();
                             }
                         }
+                    }
+                    if root.portable: VerticalLayout {
+                        alignment: center;
+                        Badge { text: "Portable"; tooltip: root.portable-tip; }
                     }
                     VerticalLayout {
                         alignment: center;

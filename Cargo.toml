@@ -79,6 +79,7 @@ windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_Threading",
 ] }
 # The Replace step's regular expressions (the spec asks for Rust's own syntax). The version in
