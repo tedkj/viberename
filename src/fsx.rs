@@ -44,7 +44,7 @@ impl Found {
         self.attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0
     }
     /// An online-only cloud file (OneDrive and the like): reading any of its bytes makes the
-    /// provider download the whole file, so it is never opened (X15WFS-3).
+    /// provider download the whole file, so it is never opened.
     pub fn online_only(&self) -> bool {
         self.attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0
     }
@@ -67,7 +67,7 @@ pub fn long(path: &Path) -> Vec<u16> {
 /// `C:\` keeps its own).
 /// An absolute path without `.` or `..` parts is kept as typed: Windows' own resolving
 /// (GetFullPathNameW, behind `std::path::absolute`) drops a trailing dot or space, and a folder
-/// named `end.` (made by another system) would become another folder (C34). A doubled
+/// named `end.` (made by another system) would become another folder. A doubled
 /// separator (`C:\a\\b`, pasted or hand-joined) is collapsed: its `\\?\` form names nothing.
 pub fn normalize(path: &Path) -> PathBuf {
     let typed = path.as_os_str().to_string_lossy().replace('/', "\\");
@@ -184,7 +184,7 @@ pub fn is_gone(e: &std::io::Error) -> bool {
 }
 
 /// A folder on a fixed local drive (`C:\...`): only such a folder is handed to the folder picker
-/// as its start (a share or a removable drive that does not answer would freeze it; C46).
+/// as its start (a share or a removable drive that does not answer would freeze it).
 /// Asks the drive type only, which reads nothing from the drive.
 pub fn local_fixed(path: &Path) -> bool {
     const DRIVE_FIXED: u32 = 3;
@@ -230,10 +230,10 @@ pub fn is_dir(path: &Path) -> bool {
 
 /// What folder `dir` names right now (a link on the way followed): its volume serial and 128-bit
 /// file id (FILE_ID_INFO). None when the volume has no stable ids (FAT, exFAT), either is zero,
-/// or it cannot be read: unknown, never "the same as" anything (RIN4-6). Opened in its `\\?\`
+/// or it cannot be read: unknown, never "the same as" anything. Opened in its `\\?\`
 /// form, as every other call here opens a path: Windows' plain-path rewriting would drop a
 /// folder name's trailing dot or space and name its neighbour (`C:\t\j.` read as the junction
-/// `C:\t\j`: audit A-Rename-3).
+/// `C:\t\j`).
 pub fn identity(dir: &Path) -> Option<(u64, u128)> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
@@ -286,7 +286,7 @@ pub fn verbatim(p: &Path) -> PathBuf {
 /// The path the file system gives the folder or file `p` names now (`GetFinalPathNameByHandleW`):
 /// junctions, symbolic links, mounted folders, `subst` drives, 8.3 short names, case and the
 /// `\\?\` form all resolved to one spelling (`\\?\C:\...` or `\\?\UNC\...`). None when it cannot be
-/// opened. What "is this inside that folder" is decided by, never the text typed (CLI round 4, A7).
+/// opened. What "is this inside that folder" is decided by, never the text typed.
 pub fn final_path(p: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
@@ -310,8 +310,8 @@ pub fn final_path(p: &Path) -> Option<PathBuf> {
 
 /// The serial number of the volume `dir` is on now, read from the nearest folder on its way up
 /// that opens (a folder gone from a drive still names that drive). Unlike `identity` it is there
-/// on FAT and exFAT too: another stick or card at the same letter has another serial (RVC3-3).
-/// Three things told apart (RVCD4-3): nothing on the way up opens (the drive away), one opens
+/// on FAT and exFAT too: another stick or card at the same letter has another serial.
+/// Three things told apart: nothing on the way up opens (the drive away), one opens
 /// but its volume gives no serial (the call failed, or the serial is 0), or the serial.
 pub fn volume_serial(dir: &Path) -> Volume {
     use std::os::windows::fs::OpenOptionsExt;
@@ -360,7 +360,7 @@ impl Volume {
 /// Every entry of `dir` with its file id, which stays with the file through a rename: what
 /// recovery matches files by when the journal's log lost lines (a power cut). None when the
 /// volume has no stable ids (FAT and exFAT ids follow the directory entry) or `dir` cannot be read.
-/// Opened in its `\\?\` form, as `identity` (A-Rename-3).
+/// Opened in its `\\?\` form, as `identity`.
 pub fn ids(dir: &Path) -> Option<Vec<(String, u128)>> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -392,7 +392,7 @@ pub fn ids(dir: &Path) -> Option<Vec<(String, u128)>> {
 /// One buffer of FILE_ID_EXTD_DIR_INFO records into `out`. Every record's header and name are
 /// checked to lie inside the buffer, at an 8-aligned offset, before they are read, and each next
 /// record to start past this one's name: a share that hands out a bad offset or name length
-/// makes it false, never a read outside the buffer (IN-VibeRename-3; the family's, as in
+/// makes it false, never a read outside the buffer (the family's, as in
 /// VibeRepos `walk::parse`).
 fn id_records(buf: &[u64], out: &mut Vec<(String, u128)>) -> bool {
     use windows_sys::Win32::Storage::FileSystem::FILE_ID_EXTD_DIR_INFO;
@@ -434,7 +434,7 @@ pub fn real_name(path: &Path) -> Option<String> {
 /// Not a Windows error: the journal's log could not be written, so no rename may follow.
 pub const NO_JOURNAL: u32 = 0xE000_0001;
 /// Not a Windows error: the by-handle mover (src/cli.rs `HandleMover`: the command line's, and the
-/// window's since window round 1) found something else at the item's name (another file id, size or
+/// window's) found something else at the item's name (another file id, size or
 /// time, or a link) and left it alone.
 pub const NOT_THE_ITEM: u32 = 0xE000_0002;
 /// Not a Windows error: the by-handle mover could not reach the item's folder as itself from the

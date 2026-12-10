@@ -3,7 +3,7 @@
 // never makes a window. Installed beside VibeRename.exe.
 
 fn main() {
-    // DLL hardening, first of all, as in the window's exe (VibeLink LINK-1): every DLL loaded from
+    // DLL hardening, first of all, as in the window's exe: every DLL loaded from
     // here on comes from System32, never from the exe's own folder. The static imports are
     // covered by the link flag /DEPENDENTLOADFLAG:0x800 (build.rs). tests/pe.rs checks this block
     // comes first.
@@ -12,8 +12,8 @@ fn main() {
         use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
-    // No Windows "No Disk" box (review fix-popup, RX1): a file call on an empty card reader gets
-    // its error back; and no "has stopped working" box either (CLI round 3, A2): a script waiting
+    // No Windows "No Disk" box: a file call on an empty card reader gets
+    // its error back; and no "has stopped working" box either: a script waiting
     // on this exe gets an exit code, never a dialog nobody sees. tests/pe.rs checks this block
     // comes next.
     // SAFETY: a process-wide setting with valid flags, the bits already set kept.

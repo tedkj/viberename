@@ -69,10 +69,10 @@ impl Listing {
     }
 
     /// EXIF DateTimeOriginal, read on first ask and kept. An online-only file is never read
-    /// (X15WFS-3: OneDrive would download the whole photo just to show the preview): None. Nor is
+    /// (OneDrive would download the whole photo just to show the preview): None. Nor is
     /// a link (a symbolic link or junction listed in the folder): opening it would open its target,
-    /// which may be on another drive or on a share (a network contact with the person's sign-in;
-    /// audit B-Rename-1): None, so it sorts and dates by its modified date, as a photo without a
+    /// which may be on another drive or on a share (a network contact with the person's sign-in):
+    /// None, so it sorts and dates by its modified date, as a photo without a
     /// date does.
     pub fn taken(&self, e: u32) -> Option<Stamp> {
         let en = &self.entries[e as usize];
@@ -157,13 +157,13 @@ pub fn scan(source: &Source, show_hidden: bool, cancelled: &dyn Fn() -> bool) ->
 }
 
 fn scan_folder(source: &Source, path: &Path, subfolders: bool, show_hidden: bool, cancelled: &dyn Fn() -> bool) -> Result<Listing, String> {
-    // A path Rust cannot spell: its lossy spelling may be another folder's (RR-7, C17).
+    // A path Rust cannot spell: its lossy spelling may be another folder's.
     if path.to_str().is_none() {
         return Err(format!("{} has a character in its name VibeRename cannot read; rename it in Explorer", path.display()));
     }
     let root = fsx::normalize(path);
     // "No folder" only when Windows says it is not there; anything else is "could not read"
-    // (a share that does not answer, a drive not ready: unknown, not gone; C23).
+    // (a share that does not answer, a drive not ready: unknown, not gone).
     match fsx::attrs(&root) {
         Ok(a) if a & fsx::ATTR_DIRECTORY != 0 => {}
         Ok(_) => return Err(format!("{} is a file, not a folder", root.display())),
@@ -200,7 +200,7 @@ fn scan_folder(source: &Source, path: &Path, subfolders: bool, show_hidden: bool
             let ix = l.entries.len() as u32;
             if go_in && f.lossy {
                 // Its path cannot be spelled from the lossy name (it would reach another
-                // folder, or none): not gone into, and said (RR-7, C17).
+                // folder, or none): not gone into, and said.
                 l.unreadable.push(dir.join(&f.name));
             } else if go_in {
                 subs.push((fsx::wide(&f.name), f.name.clone(), ix));
@@ -221,7 +221,7 @@ fn scan_folder(source: &Source, path: &Path, subfolders: bool, show_hidden: bool
 fn scan_items(source: &Source, paths: &[PathBuf], cancelled: &dyn Fn() -> bool) -> Result<Listing, String> {
     let mut l = Listing { source: Some(source.clone()), ..Listing::default() };
     // The dropped items, by folder (first seen first), each name once. Keys are made once per
-    // item and looked up, never compared pairwise: 20 000 dropped files stay quick (C47).
+    // item and looked up, never compared pairwise: 20 000 dropped files stay quick.
     let mut parents: Vec<(PathBuf, Vec<Found>, HashSet<String>)> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
     for (k, p) in paths.iter().enumerate() {
@@ -229,7 +229,7 @@ fn scan_items(source: &Source, paths: &[PathBuf], cancelled: &dyn Fn() -> bool) 
             return Err("cancelled".into());
         }
         // A path Rust cannot spell (a lone surrogate): refused, as such a folder is never gone
-        // into either. Its lossy spelling can be another file's real path (RR-7, C17).
+        // into either. Its lossy spelling can be another file's real path.
         if p.to_str().is_none() {
             l.unreadable.push(p.clone());
             continue;
@@ -435,7 +435,7 @@ pub fn view(l: &Listing, o: &ViewOpts) -> Vec<u32> {
         }
     }
     // Names (and extensions) as ranks in Explorer's order, so the sort below only ever sees total
-    // orders (StrCmpLogicalW is not one: RR-1). Indexed by entry.
+    // orders (StrCmpLogicalW is not one). Indexed by entry.
     let ranks = |w: Vec<&[u16]>| -> Vec<u32> {
         let mut by_entry = vec![0; l.entries.len()];
         for (&i, r) in v.iter().zip(fsx::natural_ranks(&w)) {

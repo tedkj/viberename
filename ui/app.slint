@@ -79,7 +79,7 @@ export component AppWindow inherits Window {
     in property <bool> recovery-open;
     in property <string> recovery-body;
     in property <string> recovery-finish: "Finish";
-    // A recovery kept unfinished for items it could not reach: Give up is offered (RVCD4-1).
+    // A recovery kept unfinished for items it could not reach: Give up is offered.
     in property <bool> recovery-give-up;
 
     out property <bool> dialog-open: root.about-open || root.options-open || root.history-open || root.prompt-open || root.recovery-open;

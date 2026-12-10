@@ -72,7 +72,7 @@ END
         rcs.push((bin, out));
     }
     println!("cargo:rerun-if-changed=assets");
-    // DLL hardening (VibeLink LINK-1): the loader takes the exes' static imports from System32
+    // DLL hardening: the loader takes the exes' static imports from System32
     // only, never from the exe's own folder (a USB stick's, or the per-user install folder).
     // LOAD_LIBRARY_SEARCH_SYSTEM32; tests/pe.rs checks the load config carries it.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

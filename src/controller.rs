@@ -47,7 +47,7 @@ pub type Fetcher<A, R> = Arc<dyn Fn(&A) -> R + Send + Sync>;
 /// How often the window looks whether a running check has its answer.
 const CHECK_POLL_MS: u64 = 50;
 
-/// `fetch` on a thread of its own, waited for at most `deadline` (FETCH_DEADLINE, review RAB-3):
+/// `fetch` on a thread of its own, waited for at most `deadline` (FETCH_DEADLINE):
 /// past it the answer is `TimedOut`, whatever the site or a proxy is doing, and the thread is
 /// left to end by itself (the real fetcher's read loop stops at the same deadline, and WinHTTP's
 /// own timeouts bound each step); its late answer goes nowhere.
@@ -206,7 +206,7 @@ struct State {
     toast_seq: i32,
     /// Toast id -> the batch its Undo button undoes.
     toast_undo: std::collections::HashMap<i32, String>,
-    /// Toast id -> the deleted preset (and where it was) its Undo button puts back (copy-ux M8).
+    /// Toast id -> the deleted preset (and where it was) its Undo button puts back.
     toast_preset: std::collections::HashMap<i32, (usize, Preset)>,
     /// Each toast's timer (a generation: only the newest timer of a toast acts) and its time.
     /// Behind a dialog a toast is inert (seen, not reachable), so its time does not run out
@@ -257,7 +257,7 @@ fn key_is(text: &str, k: Key) -> bool {
 }
 
 /// Make `m` hold `rows` (toasts, keyed by id) by removing, inserting and changing rows, so a row
-/// that stays keeps its place in the window: nothing is rebuilt that did not change (X15RFTP-2).
+/// that stays keeps its place in the window: nothing is rebuilt that did not change.
 pub fn sync_rows(m: &VecModel<ToastItem>, rows: Vec<ToastItem>) {
     let mut i = m.row_count();
     while i > 0 {
@@ -287,8 +287,8 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", scan::group(n), if n == 1 { one } else { many })
 }
 
-/// An Undo (or the recovery of an interrupted one) that could not look at every item (RVA11,
-/// RVC2-6): how many are still to undo, and that the rest can be undone later.
+/// An Undo (or the recovery of an interrupted one) that could not look at every item:
+/// how many are still to undo, and that the rest can be undone later.
 fn still_words(n: usize) -> String {
     match n {
         0 => String::new(),
@@ -299,9 +299,9 @@ fn still_words(n: usize) -> String {
 
 /// The end of the toast after the recovery of an interrupted undo that could not reach every
 /// item. Finished: what `still_words` says. Rolled back: nothing was undone, so only that those
-/// were left as they are (RVC3-5: "the rest" read as if part of it had been undone). `again`:
-/// the undo (or, `!undo`, the rename: RVCD4-4) stays unfinished, and the next start asks about it
-/// again (RVC3-6), where it can be given up on (RVCD4-1).
+/// were left as they are ("the rest" read as if part of it had been undone). `again`:
+/// the undo (or, `!undo`, the rename) stays unfinished, and the next start asks about it
+/// again, where it can be given up on.
 fn recovered_words(finish: bool, undo: bool, n: usize, again: bool) -> String {
     let left = match n {
         0 => return String::new(),
@@ -318,7 +318,7 @@ fn recovered_words(finish: bool, undo: bool, n: usize, again: bool) -> String {
     }
 }
 
-/// The end of the toast after giving up on items a recovery could not reach (RVCD4-1).
+/// The end of the toast after giving up on items a recovery could not reach.
 fn given_up_words(n: usize) -> String {
     match n {
         0 => String::new(),
@@ -328,9 +328,9 @@ fn given_up_words(n: usize) -> String {
 }
 
 /// The recovery question for batch `b`. One that a recovery kept unfinished for items it could
-/// not reach says what it waits for, by name, and what giving up on them means (RVCD4-1): "was
+/// not reach says what it waits for, by name, and what giving up on them means: "was
 /// stopped while undoing" is not what is in the way then. It goes by what that recovery found:
-/// a look at the drive here would freeze the start while a share does not answer (C12).
+/// a look at the drive here would freeze the start while a share does not answer.
 fn recovery_body(b: &apply::Batch) -> String {
     let n = plural(b.items.len(), "item", "items");
     let undoing = b.state == apply::State::Undoing;
@@ -352,7 +352,7 @@ fn recovery_body(b: &apply::Batch) -> String {
     let what = if undoing { format!("undoing a rename of {n}") } else { format!("renaming {n}") };
     let waits = match w.why {
         apply::Reach::Away => format!("it is waiting for {}, which could not be reached when it last looked (is the drive unplugged or the network share down?)", w.at),
-        // A share is called one (RVC5-7).
+        // A share is called one.
         apply::Reach::Other => {
             let what = if apply::is_share(&w.at) { "share" } else { "drive" };
             format!("it is waiting for the {what} this rename was made on: when it last looked, {} was a different {what}", w.at)
@@ -360,7 +360,7 @@ fn recovery_body(b: &apply::Batch) -> String {
         apply::Reach::Changed => format!("it is waiting for {}, which was not the folder this rename was made in when it last looked (replaced, moved or not readable)", w.at),
     };
     let back = if undoing { "With it back, finish the undo, or roll it back to the new names." } else { "With it back, finish the rename, or roll back to the old names." };
-    // What giving up costs, before the click (RVC5-5): a temporary name may stay, and Undo is gone.
+    // What giving up costs, before the click: a temporary name may stay, and Undo is gone.
     let them = if w.n == 1 {
         "the 1 item it could not reach: it stays under the name it has now (which may be a temporary name), VibeRename can no longer undo it, and it will not ask about it again".to_string()
     } else {
@@ -373,8 +373,8 @@ fn recovery_body(b: &apply::Batch) -> String {
     format!("VibeRename has not finished {what} in {} ({}): {waits}. {back} Or give up on {them}. {rest}", b.folder, when(b.time))
 }
 
-/// A History row's count: what the rename renamed, or, for a batch with items given up on
-/// (RVC5-2), what it renamed or undid and how many were given up on.
+/// A History row's count: what the rename renamed, or, for a batch with items given up on,
+/// what it renamed or undid and how many were given up on.
 fn history_count(s: &Summary) -> String {
     if s.given_up == 0 {
         return format!("{} renamed", nouns(s.files, s.folders));
@@ -388,7 +388,7 @@ fn history_count(s: &Summary) -> String {
 }
 
 /// A History row's state word, shown in place of its Undo button. A batch with items given up on
-/// and nothing left to undo says "Given up" (RVC5-3: it read as an undoable rename, with nothing
+/// and nothing left to undo says "Given up" (it read as an undoable rename, with nothing
 /// to undo); "Partly undone" when part of it was undone.
 fn history_state(s: &Summary) -> &'static str {
     if s.partly {
@@ -403,7 +403,7 @@ fn history_state(s: &Summary) -> &'static str {
 }
 
 /// A History row's tooltip: why it can or cannot be undone, then the last known names of the
-/// items given up on, so they can be found later (RVC5-5: they were in one toast only).
+/// items given up on, so they can be found later (they were in one toast only).
 fn history_why(s: &Summary) -> String {
     let why = s.blocked.clone().unwrap_or_else(|| "Rename these back".into());
     if s.given_up == 0 {
@@ -417,7 +417,7 @@ fn history_why(s: &Summary) -> String {
 }
 
 /// The batch the toolbar's Undo and Ctrl+Z are about: the newest with something left to undo
-/// (RVC5-3: a batch given up on with nothing left, newest, switched them off for older ones).
+/// (a batch given up on with nothing left, newest, switched them off for older ones).
 fn undo_pick(history: &[Summary]) -> Option<&Summary> {
     history.iter().find(|s| !s.undone && s.left)
 }
@@ -520,7 +520,7 @@ impl App {
             rx,
             wake: deps.wake,
             worker,
-            // Overlaps between batches judged by the folders the paths reach (window round 1).
+            // Overlaps between batches judged by the folders the paths reach.
             journal: Arc::new(Journal::new(deps.journal).with_canon(crate::cli::window_canonical_batch)),
             store: deps.prefs,
             pick: deps.pick_folder,
@@ -558,7 +558,7 @@ impl App {
         self.push_steps(true);
         self.push_presets();
         self.push_view();
-        // Read on a worker like any load (a share that does not answer would freeze the start; C12).
+        // Read on a worker like any load (a share that does not answer would freeze the start).
         if let Some(f) = folder.filter(|f| !f.is_empty()) {
             self.load(Source::Folder { path: PathBuf::from(f), subfolders });
             let mut st = self.st.borrow_mut();
@@ -584,7 +584,7 @@ impl App {
 
     /// Items handed over on the command line or dropped on the window: one folder opens it,
     /// anything else is the list itself.
-    /// Which of them are folders is asked on a worker ("Reading…" meanwhile; C12): a drop from
+    /// Which of them are folders is asked on a worker ("Reading…" meanwhile): a drop from
     /// a share that does not answer must not freeze the window.
     pub fn open_paths(self: &Rc<Self>, paths: Vec<PathBuf>) {
         if self.st.borrow().busy.is_some() || paths.is_empty() {
@@ -883,9 +883,9 @@ impl App {
     }
 
     /// A typed folder: quotes and blanks around it go. A trailing blank can be part of a folder's
-    /// name (C34; the picker and a drop keep it), so a typed one stays when a folder of exactly
+    /// name (the picker and a drop keep it), so a typed one stays when a folder of exactly
     /// that name is there, and goes without a word when not (it was a slip). That is asked on a
-    /// worker (C12), "Reading…" meanwhile.
+    /// worker, "Reading…" meanwhile.
     fn folder_typed(self: &Rc<Self>, t: &str) {
         let trimmed = t.trim().trim_matches('"').trim();
         if trimmed.is_empty() || self.st.borrow().busy.is_some() {
@@ -921,7 +921,7 @@ impl App {
             return;
         }
         // A start folder only on a fixed local drive: the picker opened on a share that does not
-        // answer froze the window (C46).
+        // answer froze the window.
         let start = match &self.st.borrow().source {
             Some(Source::Folder { path, .. }) if fsx::local_fixed(path) => Some(path.clone()),
             _ => None,
@@ -1525,7 +1525,7 @@ impl App {
         };
         self.save_prefs();
         self.push_presets();
-        // One click deletes, so the toast can put it back (copy-ux M8).
+        // One click deletes, so the toast can put it back.
         let id = self.toast_detail(format!("Deleted the preset {}", gone.1.name), ToastKind::Info, Some(String::new()), String::new());
         self.st.borrow_mut().toast_preset.insert(id, gone);
     }
@@ -1590,7 +1590,7 @@ impl App {
         let label = self.source_label();
         let j = self.journal.clone();
         self.run(op, move |progress| {
-            // The preview is a plan: an item changed since stays out, with its reason (C31).
+            // The preview is a plan: an item changed since stays out, with its reason.
             let verdicts = apply::changed_since(&renames, &seen);
             let mut stale = Vec::new();
             let mut go = Vec::new();
@@ -1659,7 +1659,7 @@ impl App {
             Err(e) => {
                 self.toast_detail(e, ToastKind::Error, None, String::new());
             }
-            // Give up found more out of reach than the question said (RVC5-4): nothing was done,
+            // Give up found more out of reach than the question said: nothing was done,
             // and the question comes back with the new number (below).
             Ok(Report { ask_again: Some(b), .. }) => {
                 let n = b.waiting.as_ref().map_or(0, |w| w.n);
@@ -1844,7 +1844,7 @@ impl App {
     }
 
     /// Finish or roll back the first batch asked about; `give_up`: finish, giving up on what
-    /// cannot be reached (RVCD4-1).
+    /// cannot be reached.
     fn recover_with(self: &Rc<Self>, finish: bool, give_up: bool) {
         if self.st.borrow().busy.is_some() {
             return;
@@ -1861,8 +1861,8 @@ impl App {
         }
         let undo = b.state == apply::State::Undoing;
         let j = self.journal.clone();
-        // Giving up is a finish (RVCD4-1); the report says what was given up. On what the question
-        // here said, not what the journal says now (RVC6-2).
+        // Giving up is a finish; the report says what was given up. On what the question
+        // here said, not what the journal says now.
         self.run(Op::Recover { finish, undo }, move |progress| {
             if give_up { apply::give_up(&j, &b.id, b.waiting.as_ref(), &mut apply::ByHandle::new(), progress) } else { apply::recover(&j, &b.id, finish, &mut apply::ByHandle::new(), progress) }
         });
@@ -2036,7 +2036,7 @@ impl App {
             })
             .collect();
         // Changed in place, never replaced: a new model rebuilds every toast, and a screen reader
-        // then reads an error toast that stayed out again (X15RFTP-2).
+        // then reads an error toast that stayed out again.
         let model = ui.get_toasts();
         match model.as_any().downcast_ref::<VecModel<ToastItem>>() {
             Some(m) => sync_rows(m, items),
@@ -2163,7 +2163,7 @@ impl App {
         let installed = true;
         std::thread::spawn(move || {
             let local = inspect(&installed);
-            // The exe updated or replaced under this one while it ran: nothing to compare (FED3).
+            // The exe updated or replaced under this one while it ran: nothing to compare.
             let rows = if local.replaced {
                 crate::check::replaced_rows(&release, &local)
             } else {
@@ -2221,9 +2221,9 @@ impl App {
 
     /// Save this window's change since its previous one (`Prefs`' `Merge`: each changed field,
     /// presets one by one). The store keeps it until it is written and puts it onto the file as
-    /// read right before each write (VibeTrace TA-4, R2-TRACE-1), so a second instance's presets
-    /// and choices survive, a blind start included; nothing is read here (C45). A garbled file
-    /// kept aside and replaced since start is told now (C44).
+    /// read right before each write, so a second instance's presets
+    /// and choices survive, a blind start included; nothing is read here. A garbled file
+    /// kept aside and replaced since start is told now.
     fn save_prefs(self: &Rc<Self>) {
         let (own, before) = {
             let st = self.st.borrow();

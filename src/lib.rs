@@ -95,7 +95,7 @@ impl prefs::Merge for Prefs {
                 Some(k) => latest.presets[k] = p.clone(),
                 // Added: right after the preset it follows in this window, else right before the
                 // one it precedes, else last. So Delete preset's Undo puts it back in its place
-                // in prefs.json too, and another window's presets keep theirs (rev-apply-B APB2).
+                // in prefs.json too, and another window's presets keep theirs.
                 None => {
                     let after = presets[..i].iter().rev().find_map(|o| find(&o.name)).map(|k| k + 1);
                     let at = after.or_else(|| presets[i + 1..].iter().find_map(|o| find(&o.name))).unwrap_or(latest.presets.len());

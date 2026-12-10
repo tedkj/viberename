@@ -111,8 +111,8 @@ pub fn shown(s: &str) -> String {
 /// bidirectional embeddings, overrides, isolates and marks, zero-width spaces and line
 /// separators, the soft hyphen and the Unicode tag characters (U+E0000..U+E007F). The joiners
 /// U+200C (ZWNJ) and U+200D (ZWJ) are not among them: emoji sequences and Persian, Arabic and
-/// Indic names need them (family rule, 2026-10-20). The template's set (VibeTemplate `text.rs`,
-/// IN-VibeRename-4).
+/// Indic names need them (family rule, 2026-10-20). The template's set
+/// (VibeTemplate `text.rs`).
 fn invisible(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')

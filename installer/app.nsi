@@ -76,7 +76,7 @@ Function RestartIfAsked
   ${EndIf}
 FunctionEnd
 
-; Only a folder inside the user's own profile, $PROFILE or $LOCALAPPDATA (review X15SIG-1): a
+; Only a folder inside the user's own profile, $PROFILE or $LOCALAPPDATA: a
 ; folder made anywhere else, say C:\Tools\${NAME}, inherits the drive's "Authenticated Users:
 ; Modify", so another account on the PC could swap the exe. No ".." anywhere, so a path that
 ; starts in the profile can't climb out of it. $R8 is 1 when $INSTDIR is fine, else 0.
@@ -158,7 +158,7 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-; Undoes a swap that did not complete (CLI round 3, A5): the new window exe, if it was placed
+; Undoes a swap that did not complete: the new window exe, if it was placed
 ; ($R2: the command line's new exe moves in last, so it never needs taking out), moves back to its
 ; .new name (Fail then deletes the .new files), and each old exe goes back from where it stepped
 ; aside ($R5: the window's, from $R9; $R4: the command line's, from $R7). Each step is as
@@ -213,7 +213,7 @@ Section "Install"
   SetOutPath "$INSTDIR"
   SetOverwrite on
 
-  ; Both or neither, on a first install as well as on an update (CLI round 3, A5). Both new exes
+  ; Both or neither, on a first install as well as on an update. Both new exes
   ; are unpacked in full first, as .new. A running exe can be renamed but not overwritten: the old
   ; ones step aside, the new ones take their names, and the old ones go once nothing runs them any
   ; more. The command line may be running too (a script's command): it is swapped the same way.
@@ -292,7 +292,7 @@ Section "Install"
   Call RestartIfAsked
 SectionEnd
 
-; The uninstaller's act on the exes (CLI round 4, A10): each one there is opened for writing and
+; The uninstaller's act on the exes: each one there is opened for writing and
 ; deleting with no sharing (a running exe refuses that with a sharing violation, error 32, and a
 ; held handle keeps anyone from starting it meanwhile); then each is marked for deletion on its
 ; handle, and the handles are closed, which removes them. The name itself is opened, never what a

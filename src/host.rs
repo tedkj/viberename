@@ -212,7 +212,7 @@ pub struct Px {
     pub bottom: i32,
 }
 
-/// Where a window's visible frame goes so it fits the monitor's work area (X15A11Y-3): a side
+/// Where a window's visible frame goes so it fits the monitor's work area: a side
 /// longer than the area's shrinks to it, then the frame moves inside the area (left and top edges
 /// first). None when it already fits. The window's minimum size still wins: Windows keeps it
 /// (WM_GETMINMAXINFO), so a window whose minimum is bigger than the area ends up at its minimum.
@@ -233,13 +233,13 @@ pub fn workspace_area(work: Px, primary_monitor: Px, primary_work: Px) -> Px {
     Px { left: work.left - dx, top: work.top - dy, right: work.right - dx, bottom: work.bottom - dy }
 }
 
-/// Fit a window that has just opened into its monitor's work area (X15A11Y-3; `fit_frame`):
+/// Fit a window that has just opened into its monitor's work area (`fit_frame`):
 /// the window opens at its preferred size, sized for a big screen at 100 %, which on a 1080p
 /// laptop at 150 % runs past the taskbar and puts the toasts and the status line out of sight.
 /// All in physical pixels (the process is per-monitor DPI aware, so no scaling): the work area of
 /// the monitor the window is on, and its visible frame (DWM's, without the invisible resize
 /// borders, which go back on around it). A maximized start gets its restore size fitted instead,
-/// and a minimized one waits until it is restored (X15RFTP-4). None while the window is not on
+/// and a minimized one waits until it is restored. None while the window is not on
 /// screen yet or minimized (try again later); else whether it changed.
 pub fn fit_to_work_area(hwnd: isize) -> Option<bool> {
     use windows_sys::Win32::Foundation::{POINT, RECT};

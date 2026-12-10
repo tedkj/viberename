@@ -1,14 +1,14 @@
 //! A small JSON file the app remembers things in (theme, window choices, recent entries).
 //! Missing or garbled means defaults, but a garbled file is never written over: the first write
-//! keeps it aside as `prefs.json.broken` (replacing an older copy; VibeBackup BA-3), and the
+//! keeps it aside as `prefs.json.broken` (replacing an older copy, as in VibeBackup), and the
 //! window says so. A file that is there but cannot be read right now is never overwritten.
 //!
 //! The window's changes are kept as changes, not as a merged value (the family prefs fix,
-//! VibeTrace R2-TRACE-1): every write reads the file afresh and puts the unwritten changes onto
+//! from VibeTrace): every write reads the file afresh and puts the unwritten changes onto
 //! what it read, in order, so another instance's prefs stay, even when this window started on
-//! defaults because the file could not be read then ("blind", C43). A change is this window's
+//! defaults because the file could not be read then ("blind"). A change is this window's
 //! delta (`Merge`: each changed field, presets one by one), so it never carries the window's
-//! other fields over another instance's. The UI thread never reads the file after start (C45):
+//! other fields over another instance's. The UI thread never reads the file after start:
 //! `change` hands the change over and a thread writes it. Writes are whole or not at all.
 
 use serde::Serialize;
@@ -50,7 +50,7 @@ pub struct Store<T> {
     aside: Arc<AtomicBool>,
     /// A garbled file found after start was kept aside and replaced: told at the next change.
     kept_aside: Arc<AtomicBool>,
-    /// Every write runs under the file's lock (`store_lock`, F17): prefs.json, whose presets the
+    /// Every write runs under the file's lock (`store_lock`): prefs.json, whose presets the
     /// command line also writes (`presets save` / `presets delete`).
     locked: bool,
     /// A write was refused by a read-only file planted at the lock's name (`Blocked::NotOurs`, one
@@ -109,7 +109,7 @@ pub fn read<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
 /// neither a second instance writing at the same moment nor a file of the user's that happens to
 /// have its name is ever written into or removed: a name already taken moves on to the next.
 /// It is on the disk (`sync_all`, FlushFileBuffers) before it takes the name, so a power cut
-/// right after cannot leave the name on zeros (FS10), and it is removed on every error. std's
+/// right after cannot leave the name on zeros, and it is removed on every error. std's
 /// rename replaces with POSIX semantics on NTFS: a reader holding the file open (another
 /// instance, a scanner) does not block it, where MoveFileExW is refused. The new file takes the
 /// folder's attributes and ACL, as before.

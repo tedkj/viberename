@@ -55,7 +55,7 @@ component HistoryLine inherits Rectangle {
             Text { text: root.entry.time + "  ·  " + root.entry.count; font-size: Type.small; color: Theme.ink-3; accessible-role: none; }
         }
         // In place of the Undo button: its state, with the same tooltip (why it cannot be undone,
-        // and the last known names of items given up on: RVC5-5).
+        // and the last known names of items given up on).
         if root.entry.state != "": Text {
             text: root.entry.state;
             font-size: Type.small;

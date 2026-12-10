@@ -96,7 +96,7 @@ pub trait Facts {
     fn taken(&self) -> Option<Stamp>;
     /// The name of the folder the item is in.
     fn parent(&self) -> String;
-    /// An online-only cloud file: never opened, so `taken` is None without a look (X15WFS-3).
+    /// An online-only cloud file: never opened, so `taken` is None without a look.
     fn online_only(&self) -> bool {
         false
     }
@@ -117,7 +117,7 @@ pub struct Notes {
     /// A date taken was asked for and the file has none: the modified date stood in.
     pub taken_fallback: bool,
     /// A date taken was asked for and the file is online-only, so it was not opened: the
-    /// modified date stood in (X15WFS-3).
+    /// modified date stood in.
     pub taken_online: bool,
 }
 

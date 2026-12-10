@@ -49,7 +49,7 @@ pub trait Mover {
     }
 }
 
-/// The window's mover (window round 1): every rename by handle, relative to a folder held for the
+/// The window's mover: every rename by handle, relative to a folder held for the
 /// whole run, each item proved to be the one the batch records (src/cli.rs `WindowRun`, the command
 /// line's `HandleMover` with its folders held by the window's paths). A folder swapped for a link
 /// in the middle of a run cannot lead a rename elsewhere.
@@ -74,7 +74,7 @@ impl Mover for ByHandle {
     }
 
     fn rename_item(&mut self, item: usize, from: &Path, to: &Path) -> Result<(), RenameError> {
-        // On FAT or exFAT by path, as the window always renamed (review r2).
+        // On FAT or exFAT by path, as the window always renamed.
         if self.0.on_fat(from) {
             return fsx::rename(from, to);
         }
@@ -87,7 +87,7 @@ impl Mover for ByHandle {
     }
 }
 
-/// Renames by path (tests, and the window before window round 1).
+/// Renames by path (tests, and the window before it renamed by handle).
 pub struct Disk;
 
 impl Mover for Disk {
@@ -329,7 +329,7 @@ pub struct Item {
     /// Its file id (NTFS, ReFS), which recovery finds it by whatever its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u128>,
-    /// A recovery gave up on it (RVC5-1): Give up for one it could not reach, or one left alone
+    /// A recovery gave up on it: Give up for one it could not reach, or one left alone
     /// without a file id ("check it in Explorer"). Its journal word stays the last one known, so
     /// every name it may be under (old, new, temporary, that word) stays on record; it is no
     /// longer this batch's to undo, and an older batch's Undo leaves any of its items alone that
@@ -338,7 +338,7 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub given_up: bool,
     /// Where it has no file id (FAT, exFAT, a share that gives none): what it was when it was
-    /// renamed, so Undo and recovery never take another file at its name for it (adapt round 6).
+    /// renamed, so Undo and recovery never take another file at its name for it.
     /// None in journals written before it was kept (those go by name and kind, as they did).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<Stamp>,
@@ -398,30 +398,30 @@ pub struct Batch {
     #[serde(default)]
     pub boot: u64,
     /// The folders the batch renamed in, one per volume: each the deepest folder all of that
-    /// volume's item folders are in, with what it was then (RIN4-6). Every item's folder lies
+    /// volume's item folders are in, with what it was then. Every item's folder lies
     /// under one of them (`sound`), and Undo and recovery change nothing when one is not the
     /// same folder now. Empty in journals written before these were kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<Root>,
     /// An Undo undid some of its items and left others it could not reach or look at, still to
-    /// undo: History says "Partly undone" (RVC2-8: no longer read from the items' shape, which a
+    /// undo: History says "Partly undone" (no longer read from the items' shape, which a
     /// recovery writes too). Read only on a batch that is Done: an Undone one with it set is one
-    /// an older build left so, fully undone (RVC5-8). False in journals written before it was kept.
+    /// an older build left so, fully undone. False in journals written before it was kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partly: bool,
-    /// Some of its items were given up on (`Item::given_up`; RVC5): History says how many, and
+    /// Some of its items were given up on (`Item::given_up`): History says how many, and
     /// their last known names. Its own flag, so an older build's Undone + `partly` is never read
-    /// as one (RVC5-8). False in journals written before it was kept.
+    /// as one. False in journals written before it was kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub given_up: bool,
     /// A recovery kept it unfinished for items it could not reach: what it waits for, which the
-    /// next start's question says, with a way to give up on them (RVCD4-1). None otherwise.
+    /// next start's question says, with a way to give up on them. None otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
     /// For a batch the command line wrote: each of its folders it reached through a junction, as
     /// walked (`dir`, what the items record) and as the person typed it (`typed`), so the window's
     /// text check of which batches touch which items (`touched`) also matches the spelling the
-    /// person used (RENAME3-N-8). Empty otherwise; readers before it was kept ignore it.
+    /// person used. Empty otherwise; readers before it was kept ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spellings: Vec<Spelling>,
 }
@@ -439,15 +439,15 @@ pub struct Spelling {
 pub enum Reach {
     /// Its folder does not answer (a drive unplugged, a share down).
     Away,
-    /// Another drive or share at its letter now (another volume serial: RVC3-3).
+    /// Another drive or share at its letter now (another volume serial).
     Other,
-    /// The folder the batch renamed in is not that folder now (replaced, moved: RIN4-6).
+    /// The folder the batch renamed in is not that folder now (replaced, moved).
     Changed,
 }
 
 /// What a recovery kept unfinished waits for: the first item it could not reach (why, and the
 /// folder or drive by name), how many it could not reach, and which: Give up gives up on those
-/// only (RVC5-4).
+/// only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiting {
     pub why: Reach,
@@ -468,8 +468,8 @@ pub struct Root {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<(u64, u128)>,
     /// The serial of the volume it was on (`fsx::volume_serial`), kept where there is no file id
-    /// too (FAT, exFAT): another drive or share at the same letter is not where its items are
-    /// (RVC3-3). None in journals written before it was kept, and where the volume gave none.
+    /// too (FAT, exFAT): another drive or share at the same letter is not where its items are.
+    /// None in journals written before it was kept, and where the volume gave none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<u32>,
 }
@@ -485,7 +485,7 @@ impl Batch {
     }
 
     /// Is item `i` still this batch's to undo, by the journal: off its old name and not given up
-    /// on (RVC5).
+    /// on.
     fn to_undo(&self, i: usize) -> bool {
         self.at[i] != self.items[i].from && !self.items[i].given_up
     }
@@ -520,9 +520,9 @@ enum Store {
     /// Through the journal folder held as itself (`cli_guard::own_folder`: walked from the drive
     /// down, no link taken from the app's data folder on, held so it cannot be swapped): every
     /// file is made, written, read, deleted and locked by the folder's handle, opened as itself,
-    /// so a link planted in the folder is refused, never followed (the command line's journal,
-    /// audit C-Rename-5, B-Rename-2). The window's log of a run and its claim file are never
-    /// opened to tell whether a run is going: a claim is seen in a folder listing (D-Rename-1).
+    /// so a link planted in the folder is refused, never followed (the command line's journal).
+    /// The window's log of a run and its claim file are never
+    /// opened to tell whether a run is going: a claim is seen in a folder listing.
     Held(OwnFolder),
     /// The journal folder is not there, and the reader does not make it: it holds nothing.
     Absent,
@@ -632,7 +632,7 @@ impl Journal {
         let path = self.json(&b.id);
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let r = (|| {
-            // Made new as itself (window round 1): anything left at the temporary name goes first
+            // Made new as itself: anything left at the temporary name goes first
             // (a link there is removed itself, never followed), and a link planted again in that
             // instant makes the save fail; nothing is ever written through one.
             use std::os::windows::fs::OpenOptionsExt;
@@ -688,7 +688,7 @@ impl Journal {
     ///
     /// Through a held folder (`held`) the old log is deleted by the folder's handle and the new one
     /// made by it, never opened by name: a link planted at `<id>.log` is refused (`link`), never
-    /// truncated through (audit C-Rename-5). Made with no sharing at all.
+    /// truncated through. Made with no sharing at all.
     fn open_log(&self, b: &Batch) -> std::io::Result<Log> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
@@ -697,7 +697,7 @@ impl Journal {
             Store::Absent => return Err(absent()),
             Store::Path => {}
         }
-        // Opened as itself (window round 1): a link planted at the log's name is never truncated
+        // Opened as itself: a link planted at the log's name is never truncated
         // through; it is removed itself and the log made again, once.
         let open = || std::fs::OpenOptions::new().create(true).write(true).truncate(true).share_mode(FILE_SHARE_READ).custom_flags(OPEN_AS_ITSELF).open(self.log_path(&b.id));
         let mut tries = 0;
@@ -725,15 +725,15 @@ impl Journal {
     /// Is `id` being run right now (by this or another process): its log held open by a run, or
     /// the batch claimed (`claim`) by a rename, an undo or a recovery?
     pub fn live(&self, id: &str) -> bool {
-        // The claim first (RENAME-V2-3): it is held from before a run's batch is saved, so a
+        // The claim first: it is held from before a run's batch is saved, so a
         // check never opens the log of a batch being run, which in the instant between the
         // batch's save and the log's open would make that run fail on the log.
         self.claimed(id) || self.log_held(id)
     }
 
     /// Is `id`'s log held open by a run right now? Through a held folder never asked (false): that
-    /// look opens the log for writing, in the way of a window run about to open it (audit
-    /// D-Rename-1); the claim (`claimed`) tells a run of this build, and only a run of a build from
+    /// look opens the log for writing, in the way of a window run about to open it;
+    /// the claim (`claimed`) tells a run of this build, and only a run of a build from
     /// before claims holds its log without one.
     pub fn log_held(&self, id: &str) -> bool {
         if !matches!(self.store, Store::Path) {
@@ -759,8 +759,8 @@ impl Journal {
     ///
     /// A sharing violation (32) is another process's claim, or a check (`claimed`) opening it this
     /// instant; "access denied" (5) is a claim let go this instant, still being deleted. Both are
-    /// asked again a few times, 20 ms apart, before 32 is `Busy` (RENAME-V2-3). A 5 that stays is
-    /// looked at (RENAME-V2-2): a read-only file there is made writable, an empty folder there is
+    /// asked again a few times, 20 ms apart, before 32 is `Busy`. A 5 that stays is
+    /// looked at: a read-only file there is made writable, an empty folder there is
     /// removed, once, and the claim tried again; what is still in the way is `Blocked`.
     ///
     /// Through a held folder (`held`) the claim is the guard's lock file (`OwnFolder::lock`): made
@@ -780,7 +780,7 @@ impl Journal {
             Store::Absent => return Err(ClaimError::Io(absent())),
             Store::Path => {}
         }
-        // Opened as itself (window round 1): a link planted at the claim's name is the one thing
+        // Opened as itself: a link planted at the claim's name is the one thing
         // deleted when the handle closes, never what it leads to; it goes at once and the claim is
         // made again, once.
         let open = || std::fs::OpenOptions::new().write(true).access_mode(WRITE_AND_DELETE).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE | OPEN_AS_ITSELF).open(&path);
@@ -835,7 +835,7 @@ impl Journal {
     /// violation exactly while a claim holds the file; one not there, or being deleted, is free.
     ///
     /// Through a held folder (`held`) the claim file is never opened (a handle on it, even for an
-    /// instant, is in the way of a window run taking its claim: audit D-Rename-1): it is looked
+    /// instant, is in the way of a window run taking its claim): it is looked
     /// for in a folder listing (`claim_seen`), and anything but "no claim file" counts as claimed
     /// (busy, never a guess that nothing runs). What a listing says is for showing and for
     /// waiting only: the claim itself (`claim`, an exclusive open) is the lock, and the command
@@ -924,7 +924,7 @@ impl Journal {
 
     /// Every batch on disk that reads, newest first, and how many cannot be read now or are
     /// garbled. Those are left exactly as they are (never written over, never pruned); start
-    /// tells the user (C43). One pass over the files.
+    /// tells the user. One pass over the files.
     fn read_all(&self) -> (Vec<Batch>, usize) {
         let names: Vec<std::ffi::OsString> = match &self.store {
             Store::Path => {
@@ -1048,8 +1048,8 @@ fn held_claim(o: &OwnFolder, id: &str, path: &Path) -> Result<Claim, ClaimError>
 /// written, and the window's `log_held` look still sees it held. The name is judged by the caller
 /// (`held_log`: `check_new_name`). The app's own, a kit wish: the guard's `create_shared_at` also
 /// asks for DELETE and read-attributes access, so a reader that does not share deleting (most
-/// readers but Rust's std and the guard) is refused while a run holds the log (measured in the
-/// 2026-11-30 review); a `create_shared_at` without DELETE access would replace this.
+/// readers but Rust's std and the guard) is refused while a run holds the log (measured on
+/// 2026-11-30); a `create_shared_at` without DELETE access would replace this.
 fn create_log_at(folder: &guard::Held, name: &OsStr) -> Result<std::fs::File, AtError> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -1183,7 +1183,7 @@ impl Sink for Log {
 /// A name the journal may hold for an item: one name in its folder, never a path. Names that
 /// Windows' plain paths cannot reach (`x.`, `y `, `aux.c`) are listed and renamed like any other,
 /// so an old name may be one of those; one with a separator, a drive or stream colon, a control
-/// character, `.`, `..` or nothing at all is no name (IN-VibeRename-1).
+/// character, `.`, `..` or nothing at all is no name.
 pub fn journal_name(n: &str) -> bool {
     use crate::names::Problem;
     n != "." && n != ".." && matches!(names::name_problem(n), None | Some(Problem::TrailingDot | Problem::TrailingSpace | Problem::Reserved(_)))
@@ -1193,23 +1193,23 @@ pub fn journal_name(n: &str) -> bool {
 /// one `done`, when kept) per item, failures only of items it has, every folder a full path
 /// without `.` or `..`, every name one name (`journal_name`; a new or temporary name passes
 /// `name_problem` itself, as it did when planned). Anything else is damaged: shown as such and
-/// never run (IN-VibeRename-1, IN-VibeRename-2: a length that does not match would panic).
+/// never run (a length that does not match would panic).
 ///
 /// Every item's folder lies under one of the batch's `roots` (at most one per volume), or, in a
 /// journal from before roots were kept, under the one folder its place names (`labelled_dir`:
 /// the folder picked, or the one items were dropped from): a tampered item in an unrelated
-/// folder makes the batch damaged (RIN4-6, RF4-7). An item in a subfolder of it is not, with
+/// folder makes the batch damaged. An item in a subfolder of it is not, with
 /// or without an item in the folder itself. Items dropped from several folders name none, so
 /// such a journal is bound only as the rest of this says. An old name that is a device name
 /// (`CON`, `NUL`, `COM1`) is taken only with the item's file id, so Undo renames onto it only
-/// the very file it renamed (RIN4-7).
+/// the very file it renamed.
 pub fn sound(b: &Batch, id: &str) -> bool {
     let n = b.items.len();
-    // One pass over the items and one over the roots, whatever the journal holds (RF4-7: `load`
+    // One pass over the items and one over the roots, whatever the journal holds (`load`
     // runs this at start, for up to `scan::MAX_ITEMS` items).
     let bound = if b.roots.is_empty() {
         // A journal from before roots were kept: under the folder its place names, when that is
-        // one folder (RF4-7).
+        // one folder.
         labelled_dir(&b.folder).is_none_or(|top| {
             let top = plan::key(top);
             b.items.iter().all(|it| under(&plan::key(&it.dir), &top))
@@ -1272,7 +1272,7 @@ fn volume_key(p: &Path) -> String {
     }
 }
 
-/// Is `at` (`drive`'s word for a path) a network share, `\\server\share` (RVC5-7: it was called a
+/// Is `at` (`drive`'s word for a path) a network share, `\\server\share` (it was called a
 /// drive)?
 pub fn is_share(at: &str) -> bool {
     use std::path::{Component, Prefix};
@@ -1298,7 +1298,7 @@ fn drive(p: &Path) -> String {
 }
 
 /// Why an item out of reach was left as it is; `at`, the drive or folder `why` is about.
-/// Another drive at its letter now is said as such (RVCD4-2: it was said as an unplugged one,
+/// Another drive at its letter now is said as such (it was said as an unplugged one,
 /// while Explorer shows that letter, and often a folder of that name, right there).
 fn unreached_words(why: Reach, at: &str) -> String {
     match why {
@@ -1325,13 +1325,13 @@ fn roots_of(items: &[Item]) -> Vec<Root> {
 }
 
 /// A root that is not the folder it was when the batch began (replaced, moved, or a link put at
-/// its path since): its items are not there (RIN4-6). By file id, where it had one.
+/// its path since): its items are not there. By file id, where it had one.
 fn root_changed(b: &Batch) -> Option<&Root> {
     b.roots.iter().find(|r| r.id.is_some() && fsx::identity(&r.dir) != r.id)
 }
 
 /// The volumes (`volume_key`) whose root is on another volume now than when the batch began:
-/// another stick, card or share at the same letter (RVC3-3). Their items are not reached, never
+/// another stick, card or share at the same letter. Their items are not reached, never
 /// "deleted since": whatever answers at their paths now is not where they are. With each, whether
 /// it is said as another drive at the letter (`other_drive_there`), or as away.
 fn away_volumes(b: &Batch) -> HashMap<String, bool> {
@@ -1341,7 +1341,7 @@ fn away_volumes(b: &Batch) -> HashMap<String, bool> {
 /// Is the other serial read for a root (`away_volumes`) the drive or share at its letter? Only when
 /// the folder that serial was read from (the nearest one on the way up that opens) is on the
 /// volume of the path's own drive, with nothing below it on the way that is there but does not
-/// open (RVC5-7: through a mount point or a junction whose volume is away, the walk read the
+/// open (through a mount point or a junction whose volume is away, the walk read the
 /// serial of the drive the mount point is on, and Undo said "C: is now a different drive", asking
 /// to put back a drive that is in). Otherwise it is away: its items are left alone all the same.
 fn other_drive_there(dir: &Path) -> bool {
@@ -1369,7 +1369,7 @@ fn other_drive_there(dir: &Path) -> bool {
 }
 
 /// Is a root kept with serial `then` on another volume now (`now`)? One that opens but gives no
-/// serial now is not taken for the same one (RVCD4-3: some redirectors and user-mode file systems
+/// serial now is not taken for the same one (some redirectors and user-mode file systems
 /// give none). Nothing opening at all is the drive away: `unanswered`'s rule. A journal from
 /// before serials were kept (`then` None) behaves as before.
 fn swapped(then: Option<u32>, now: fsx::Volume) -> bool {
@@ -1474,13 +1474,13 @@ pub struct Report {
     /// (full path before, full path now) of every item that moved in this run.
     pub moved: Vec<(PathBuf, PathBuf)>,
     /// Undo: items it could not look at (their folder not reached, or the look refused), still
-    /// to undo; the batch then stays in History for a later Undo (RVA11).
+    /// to undo; the batch then stays in History for a later Undo.
     pub still: usize,
-    /// Recovery: the batch stays unfinished, and the next start asks about it again (RVC3-6).
+    /// Recovery: the batch stays unfinished, and the next start asks about it again.
     pub again: bool,
-    /// Recovery: items it could not reach and gave up on (RVCD4-1): left as they are.
+    /// Recovery: items it could not reach and gave up on: left as they are.
     pub given_up: usize,
-    /// Give up found more out of reach than the question said (RVC5-4): nothing was done, and
+    /// Give up found more out of reach than the question said: nothing was done, and
     /// this is the batch to ask about again, with the new number.
     pub ask_again: Option<Box<Batch>>,
     /// Rename: the items moved as the report says, but the journal could not be finished (why,
@@ -1575,7 +1575,7 @@ fn report(b: &Batch, cur: &[String], want: &[(usize, String)], failed: &HashMap<
 }
 
 /// A dropped list after a run: each path that moved, at its new place. One key per path, looked
-/// up: 20 000 dropped items renamed stay quick on the UI thread (C47).
+/// up: 20 000 dropped items renamed stay quick on the UI thread.
 pub fn follow(paths: &mut [PathBuf], moved: &[(PathBuf, PathBuf)]) {
     let by: HashMap<String, &PathBuf> = moved.iter().map(|(from, to)| (plan::key(from), to)).collect();
     for p in paths.iter_mut() {
@@ -1607,7 +1607,7 @@ pub struct Seen {
     pub id: Option<u128>,
 }
 
-/// Is each item still what the preview showed? The preview is a plan, not a fact (C31): right
+/// Is each item still what the preview showed? The preview is a plan, not a fact: right
 /// before the batch runs, every folder is read again, and an item that is gone, renamed, or a
 /// file whose size or time changed since gets its reason (it is left out of the batch: a Date
 /// or Template step may name it from facts that no longer hold). An item seen with a file id
@@ -1718,7 +1718,7 @@ pub fn rename_typed(j: &Journal, id: &str, folder: &str, renames: &[Rename], ids
     let want: Vec<(usize, String)> = b.items.iter().enumerate().map(|(i, it)| (i, it.to.clone())).collect();
     // Nothing was renamed when the run could not start (its journal not written, or its log not
     // opened after the batch was saved): the batch goes too, so it never looks like a rename that
-    // ran (CLI round 5: a plan's applied mark asks the journal whether its batch exists).
+    // ran (a plan's applied mark asks the journal whether its batch exists).
     let failed = match run_moves(j, &mut b, &mut cur, &want, true, mover, progress) {
         Ok(f) => f,
         Err(e) => {
@@ -1762,8 +1762,8 @@ fn blocked<'c>(all: &[Batch], pos: usize, live: &dyn Fn(&str) -> bool, canon: &d
     let b = &all[pos];
     let given_up = b.given_up_count();
     // A batch with items given up on says so, never "Already undone" or "Nothing of it is left to
-    // undo" alone (RVC5-2, RVC5-3). An Undone one an older build left with `partly` set is
-    // undone (RVC5-8).
+    // undo" alone. An Undone one an older build left with `partly` set is
+    // undone.
     if b.state == State::Undone {
         return Some(if given_up == 0 { "Already undone".into() } else { given_up_why(given_up, undone_count(b) > 0) });
     }
@@ -1777,7 +1777,7 @@ fn blocked<'c>(all: &[Batch], pos: usize, live: &dyn Fn(&str) -> bool, canon: &d
     let mine_text = touched(b);
     for (k, newer) in all[..pos].iter().enumerate().filter(|(_, n)| n.state != State::Undone) {
         let theirs = canon(k).map(|c| touched(&c));
-        // The batches' own text overlapping blocks too (review r3): a canonical form taken from a
+        // The batches' own text overlapping blocks too: a canonical form taken from a
         // root above a junction keeps the text below it, so neither comparison alone sees all.
         let touch = overlaps(&mine_text, &touched(newer))
             || match (&mine, &theirs) {
@@ -1809,17 +1809,17 @@ pub struct Summary {
     pub undone: bool,
     /// Partly undone: an Undo could not look at every item, so it stays for a later Undo (the
     /// toast said how many; History only says so, as items renamed by hand since also count
-    /// here, and a later Undo passes them over). With `undone`: undone but for items given up on
-    /// (RVC5-2).
+    /// here, and a later Undo passes them over). With `undone`: undone but for items given up
+    /// on.
     pub partly: bool,
     /// Items it undid (the rename renamed them, the journal has them at their old names now, and
     /// they were not given up on): what History counts for a batch with items given up on.
     pub back: usize,
-    /// How many of its items were given up on (RVC5), and the last known full names of the first
-    /// few (`GIVEN_UP_SHOWN`), which History shows (RVC5-5).
+    /// How many of its items were given up on, and the last known full names of the first
+    /// few (`GIVEN_UP_SHOWN`), which History shows.
     pub given_up: usize,
     pub given_up_at: Vec<String>,
-    /// Something of it is still to undo, by the journal (RVC5-3: the toolbar's Undo and Ctrl+Z
+    /// Something of it is still to undo, by the journal (the toolbar's Undo and Ctrl+Z
     /// pass over a batch with nothing left).
     pub left: bool,
     /// Why it cannot be undone now (None: it can).
@@ -1829,7 +1829,7 @@ pub struct Summary {
 /// How many given-up names History shows per batch (the rest is counted).
 pub const GIVEN_UP_SHOWN: usize = 5;
 
-/// Why a batch with `n` items given up on cannot be undone (RVC5-2, RVC5-3): `some_undone`, it
+/// Why a batch with `n` items given up on cannot be undone: `some_undone`, it
 /// was undone but for those.
 fn given_up_why(n: usize, some_undone: bool) -> String {
     let keep = if n == 1 { "it keeps the name it has now" } else { "they keep the names they have now" };
@@ -1850,7 +1850,7 @@ pub fn summaries(j: &Journal) -> Vec<Summary> {
     // Over every batch, so an unfinished newer one blocks what it touched.
     let all: Vec<Batch> = j.all();
     // Each batch put in canonical form at most once for all the comparisons (the window's form
-    // walks its folders: window round 1).
+    // walks its folders).
     let canon: Vec<std::cell::OnceCell<Option<std::borrow::Cow<Batch>>>> = all.iter().map(|_| std::cell::OnceCell::new()).collect();
     let cache = std::cell::RefCell::new(CanonCache::new());
     let canon_of = |k: usize| canon[k].get_or_init(|| j.canonical_with(&all[k], &mut cache.borrow_mut())).as_ref().map(|c| std::borrow::Cow::Borrowed(c.as_ref()));
@@ -1858,11 +1858,11 @@ pub fn summaries(j: &Journal) -> Vec<Summary> {
         .filter(|&i| !all[i].unfinished())
         .map(|i| {
             let b = &all[i];
-            // Items given up on are not counted as renamed: they are counted on their own (RVC5-2).
+            // Items given up on are not counted as renamed: they are counted on their own.
             let done = |dir: bool| b.items.iter().zip(&b.done).filter(|(it, d)| **d && it.is_dir == dir && !it.given_up).count();
             let back = undone_count(b);
             // Done: the rest is still to undo. Undone: undone but for items given up on, by its own
-            // flag; an older build's Undone with `partly` set is fully undone (RVC5-8).
+            // flag; an older build's Undone with `partly` set is fully undone.
             let partly = match b.state {
                 State::Done => b.partly,
                 State::Undone => b.given_up && back > 0,
@@ -1924,7 +1924,7 @@ fn touched_as_written(b: &Batch) -> HashSet<String> {
         return s;
     }
     // Items given up on are not its to undo, and do not block an older batch: that one's Undo
-    // checks their names itself (RVC5-1: `given_up_names`).
+    // checks their names itself (`given_up_names`).
     for (i, (it, now)) in b.items.iter().zip(&b.at).enumerate() {
         if !b.to_undo(i) {
             continue;
@@ -1935,7 +1935,7 @@ fn touched_as_written(b: &Batch) -> HashSet<String> {
     s
 }
 
-/// Every item that `batches` gave up on (RVC5-1), by each folder it may be in (where the batch
+/// Every item that `batches` gave up on, by each folder it may be in (where the batch
 /// planned it, and where the journal's word for its folders puts it), with that word.
 fn given_up_names(batches: &[Batch]) -> HashMap<String, Vec<(&Item, &str)>> {
     let mut m: HashMap<String, Vec<(&Item, &str)>> = HashMap::new();
@@ -1962,8 +1962,8 @@ fn may_be_under(g: &Item, said: &str, n: &str) -> bool {
     [Some(g.from.as_str()), Some(g.to.as_str()), Some(said), g.temp.as_deref()].into_iter().flatten().any(|m| fold(m) == f) || batch_name(&lowered, &low(said), &low(n))
 }
 
-/// May the item named `n` in folder `dir` be, or be inside, something `lost` holds (RVC5-1,
-/// RVC6-1)? Its own name in `dir`, then each folder on the way up to the top of the path, as
+/// May the item named `n` in folder `dir` be, or be inside, something `lost` holds?
+/// Its own name in `dir`, then each folder on the way up to the top of the path, as
 /// any folder given up on may be under that folder's name in the one above it.
 fn under_given_up(lost: &HashMap<String, Vec<(&Item, &str)>>, dir: &Path, n: &str) -> bool {
     let hit = |at: &Path, n: &str, folder: bool| lost.get(&plan::key(at)).is_some_and(|v| v.iter().any(|(g, said)| (!folder || g.is_dir) && may_be_under(g, said, n)));
@@ -2006,7 +2006,7 @@ pub fn touches(b: &Batch, paths: &HashSet<String>) -> bool {
 }
 
 /// Folder `dir` does not answer now (a drive unplugged, a share down), told from one that is
-/// gone (RVC2-7). It is not a folder now, and either no folder above it answers (the drive or
+/// gone. It is not a folder now, and either no folder above it answers (the drive or
 /// share itself is away) or the nearest one that does still holds its name without it being
 /// a folder that answers (a look refused, a mount point whose volume is away). One that the
 /// nearest answering folder above does not hold was renamed, moved or deleted since.
@@ -2063,12 +2063,12 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
         return Err(why);
     }
     let mut b = all[pos].clone();
-    // What newer batches gave up on (RVC5-1): names alone cannot tell those files from this
+    // What newer batches gave up on: names alone cannot tell those files from this
     // batch's items.
     let lost = given_up_names(&all[..pos]);
     if let Some(r) = root_changed(&b) {
-        // One that does not answer is away (a drive with file ids unplugged), not another folder
-        // (RVC5-6): only a folder there that is another one is "not the folder".
+        // One that does not answer is away (a drive with file ids unplugged), not another folder:
+        // only a folder there that is another one is "not the folder".
         if unanswered(&r.dir) {
             return Err(away_refusal(&r.dir));
         }
@@ -2082,20 +2082,20 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
     // Items whose folder did not answer (a drive unplugged, a share down), with the drive at
     // their letter when it is another one now: nothing known.
     let mut unreached: Vec<(&Path, Option<String>)> = Vec::new();
-    // Items whose look was refused (C23): nothing known either.
+    // Items whose look was refused: nothing known either.
     let mut unlooked = 0usize;
     let away = away_volumes(&b);
     for (i, it) in b.items.iter().enumerate() {
         // Anything not at its old name goes back: renamed ones, and one stranded in a temp name.
-        // Not one given up on (RVC5): it is not this batch's to undo.
+        // Not one given up on: it is not this batch's to undo.
         if !b.to_undo(i) {
             continue; // never renamed (or put back already, or given up on), nothing to undo
         }
         let p = dirs[i].join(&cur[i]);
-        // Another drive at the same letter (RVC3-3): not looked at, as a file with the same name
+        // Another drive at the same letter: not looked at, as a file with the same name
         // there is not this one.
         if let Some(&other) = away.get(&volume_key(&it.dir)) {
-            // Said as another drive only where it is one (RVC5-7); else as away.
+            // Said as another drive only where it is one; else as away.
             if other {
                 let d = drive(&it.dir);
                 skipped.push((p.display().to_string(), unreached_words(Reach::Other, &d)));
@@ -2107,8 +2107,8 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
             continue;
         }
         // Without a file id, a name that a file a newer batch gave up on may be under could hold
-        // that file, not this one (RVC5-1), and so could a folder above it whose name a folder
-        // given up on may be under: what is in it may be that folder's (RVC6-1). Left alone.
+        // that file, not this one, and so could a folder above it whose name a folder
+        // given up on may be under: what is in it may be that folder's. Left alone.
         // With an id, the id tells (below).
         if it.id.is_none() && [&dirs[i], &it.dir].into_iter().any(|d| under_given_up(&lost, d, &cur[i])) {
             skipped.push((p.display().to_string(), "VibeRename gave up on this one in a newer rename, so it cannot tell which file this is; check it in Explorer".into()));
@@ -2123,9 +2123,9 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
             }
         };
         // "Gone" only when Windows says so and the item's folder answers; a look that was
-        // refused is unknown (C23), and so is one in a folder that does not answer (FEA3). A
-        // folder gone from one that answers above it was renamed, moved or deleted (RVC2-7).
-        // Without an id, the stamp the batch kept (adapt round 6): a file of another size or last
+        // refused is unknown, and so is one in a folder that does not answer. A
+        // folder gone from one that answers above it was renamed, moved or deleted.
+        // Without an id, the stamp the batch kept: a file of another size or last
         // write, a folder of another creation time, or another kind at the name is not this item.
         // A batch from before stamps were kept goes by the name, as it did.
         let same_stamp = |f: &fsx::Found| it.id.is_some() || (f.is_dir() == it.is_dir && it.stamp.is_none_or(|s| s.fits(f.is_dir(), f.size, f.modified, f.created)));
@@ -2138,7 +2138,7 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
                 skipped.push((p.display().to_string(), unreached_words(Reach::Away, "")));
             }
             // Its folder not a folder now and not unreached: gone too (a file at its name answers
-            // "the directory name is invalid", not "not found"; RVC3-7).
+            // "the directory name is invalid", not "not found").
             Err(e) if fsx::is_gone(&e) || !fsx::is_dir(&dirs[i]) => skipped.push((p.display().to_string(), "renamed, moved or deleted since".into())),
             Err(e) => {
                 unlooked += 1;
@@ -2148,15 +2148,15 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
         }
     }
     // An item that could not be looked at is not settled: closing the batch would lose its undo
-    // for good (RVA11). The batch then stays Done, with what was undone saved, and a later Undo
+    // for good. The batch then stays Done, with what was undone saved, and a later Undo
     // takes the rest (items back at their old names are passed over). One looked at and found
     // renamed or gone since is settled.
     let still = unreached.len() + unlooked;
     // Nothing to undo and nothing could even be looked at: closing the batch now would lose its
-    // undo for when the drive or share is back (FEA3). It stays as it is.
+    // undo for when the drive or share is back. It stays as it is.
     if want.is_empty() && !unreached.is_empty() && unreached.len() == skipped.len() {
         return Err(match &unreached[0] {
-            // Another drive at the letter is not an unplugged one (RVCD4-2).
+            // Another drive at the letter is not an unplugged one.
             (_, Some(d)) => other_refusal(d),
             (dir, None) => away_refusal(dir),
         });
@@ -2390,12 +2390,12 @@ pub fn recover_to(j: &Journal, id: &str, end: End, mover: &mut dyn Mover, progre
     recovery(j, id, Want::Names(end), false, None, mover, progress)
 }
 
-/// Finish an unfinished batch and give up on the items it cannot reach (RVCD4-1): they keep
+/// Finish an unfinished batch and give up on the items it cannot reach: they keep
 /// whatever names they have, are no longer this batch's to undo, and the batch is closed, so
 /// the question is not asked again and older batches over them are not blocked by it. They are
-/// recorded as given up on, at their last known names (RVC5): History shows them, and an older
-/// batch's Undo leaves its items alone that names alone cannot tell from them (RVC5-1).
-/// `asked`: what the question the user answered said was waiting (RVC6-2: not the journal's,
+/// recorded as given up on, at their last known names: History shows them, and an older
+/// batch's Undo leaves its items alone that names alone cannot tell from them.
+/// `asked`: what the question the user answered said was waiting (not the journal's,
 /// which another window may have changed since).
 pub fn give_up(j: &Journal, id: &str, asked: Option<&Waiting>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
     recovery(j, id, Want::Finish(true), true, asked, mover, progress).map(|r| r.0)
@@ -2421,11 +2421,11 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
         Want::Names(End::NewNames) => !undoing,
     };
     let Located { mut found, failed: failed_before, unsure, mut orphaned, renamed_since, said, exact } = locate(j, &b);
-    // A folder the batch renamed in that is not that folder now (RIN4-6), or on another drive at
-    // the same letter (RVC3-3): its items are left alone, as under a batch folder that was not
+    // A folder the batch renamed in that is not that folder now, or on another drive at
+    // the same letter: its items are left alone, as under a batch folder that was not
     // found, and are not reached (below).
     // A root that does not answer (a drive with file ids unplugged) is away, said as such; only a
-    // folder there that is another one is Changed (RVC5-6). Its items are left alone either way.
+    // folder there that is another one is Changed. Its items are left alone either way.
     let root_off = root_changed(&b);
     let changed = root_off.filter(|r| !unanswered(&r.dir)).map(|r| r.dir.display().to_string());
     let away = away_volumes(&b);
@@ -2439,7 +2439,7 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
     let mut missing = Vec::new();
     let mut cur: Vec<String> = Vec::with_capacity(found.len());
     for (i, f) in found.iter().enumerate() {
-        // Given up on before (RVC5: an undo of a batch with such items, cut short): no run moves
+        // Given up on before (an undo of a batch with such items, cut short): no run moves
         // it, and it keeps its word.
         if b.items[i].given_up {
             cur.push(said[i].clone());
@@ -2455,12 +2455,12 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
         }
     }
     let renaming = b.state == State::Running;
-    // Give up gives up on what the question said was waiting, no more (RVC5-4: it gave up on
+    // Give up gives up on what the question said was waiting, no more (it gave up on
     // whatever was out of reach at the click, the 500 renamed before with 5 out of reach the
     // first time, say, with the whole share down the second). More out of reach now than then:
     // nothing is done, and the question is asked again with the new number. What the question
     // said is what the window showed, not the journal's word now: another window may have asked
-    // again since, with more (RVC6-2: "the 5 items" gave up on 505).
+    // again since, with more ("the 5 items" gave up on 505).
     if give_up {
         let pre = dirs_now(&b.items, &cur);
         let now: Vec<usize> = missing.iter().copied().filter(|&i| (off[i] || unanswered(&pre[i])) && (renaming || said[i] != b.items[i].from)).collect();
@@ -2510,16 +2510,16 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
     let dirs = dirs_now(&b.items, &cur);
     // An undo's item whose folder does not answer (a drive unplugged, a share down) is not
     // settled: closing the batch, or giving the item its old name in the journal, would lose its
-    // undo for good (RVC2-6). As `undo` does (RVA11), it keeps the journal's word and the batch
+    // undo for good. As `undo` does, it keeps the journal's word and the batch
     // stays Done for a later Undo. So does one under a folder that is not the batch's now, or on
-    // another drive at the same letter (RVC3-3): `undo` refuses those too. One the journal says
-    // is back at its old name already is settled, not still to undo (RVC3-4). A rename's item out
-    // of reach is not settled either (RVCD4-4: the batch was closed as Done over items left
+    // another drive at the same letter: `undo` refuses those too. One the journal says
+    // is back at its old name already is settled, not still to undo. A rename's item out
+    // of reach is not settled either (the batch was closed as Done over items left
     // half-renamed, some in temporary names): it is unreached, whatever its journal word.
     let out_of_reach: HashSet<usize> = missing.iter().copied().filter(|&i| off[i] || unanswered(&dirs[i])).collect();
     let unreached: HashSet<usize> = out_of_reach.iter().copied().filter(|&i| renaming || said[i] != b.items[i].from).collect();
     let reach = |i: usize| reach_of(&b.items[i], &dirs[i], &away, changed.as_deref());
-    // Given up on (RVCD4-1): every item still unreached.
+    // Given up on: every item still unreached.
     if give_up {
         r.given_up = unreached.len();
     } else {
@@ -2527,7 +2527,7 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
     }
     for &i in &missing {
         // Finishing an undo, one out of reach that the journal has at its old name already is
-        // settled: not an exception to the finish (RVCD4-6).
+        // settled: not an exception to the finish.
         if !renaming && finish && out_of_reach.contains(&i) && !unreached.contains(&i) {
             continue;
         }
@@ -2554,10 +2554,10 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
     b.at = cur;
     // Where the log is not taken at its word (another session: lines may be lost), an unreached
     // item without a file id may not be at its journal word, and a later Undo would go by that
-    // name alone: the wrong file where items share names (a swap; RVC3-6). The batch stays
+    // name alone: the wrong file where items share names (a swap). The batch stays
     // unfinished then, so the next start asks again, and with the drive back `locate` handles
     // only what is unambiguous. A rename's unreached item has no later Undo that finishes it:
-    // the rename stays unfinished whenever one is left (RVCD4-4). Given up on: closed.
+    // the rename stays unfinished whenever one is left. Given up on: closed.
     r.again = !give_up && !unreached.is_empty() && (renaming || !exact && unreached.iter().any(|&i| b.items[i].id.is_none()));
     let waiting = if r.again {
         unreached.iter().min().map(|&i| {
@@ -2571,20 +2571,20 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
     };
     // An item left alone without a file id: its journal word may hold another item's file by
     // now, and Undo goes by names alone there, so Undo must not touch it (the report said
-    // "check it in Explorer"). It is given up on (RVC5): it keeps its last word, so every name it
-    // may be under stays on record, and an older batch's Undo leaves those names alone (RVC5-1:
-    // saved at its old name, it freed that Undo to go by names over it). With an id the word
-    // stays: Undo checks the id. So does an item out of reach: an undo's is still to undo
-    // (RVC2-6), one back at its old name by the journal is settled, a rename's keeps it open.
+    // "check it in Explorer"). It is given up on: it keeps its last word, so every name it
+    // may be under stays on record, and an older batch's Undo leaves those names alone
+    // (saved at its old name, it freed that Undo to go by names over it). With an id the word
+    // stays: Undo checks the id. So does an item out of reach: an undo's is still to undo,
+    // one back at its old name by the journal is settled, a rename's keeps it open.
     for &i in &missing {
         if b.items[i].id.is_none() && !out_of_reach.contains(&i) {
             b.items[i].given_up = true;
         }
     }
     if give_up {
-        // Given up on (RVC5): no longer this batch's to undo, and not blocking an older one, but
+        // Given up on: no longer this batch's to undo, and not blocking an older one, but
         // at the journal's last word for them, not rewritten to their old names: the names they
-        // may be under stay on record, for History and for an older batch's Undo (RVC5-1).
+        // may be under stay on record, for History and for an older batch's Undo.
         for &i in &unreached {
             b.items[i].given_up = true;
         }
@@ -2593,15 +2593,15 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
     // Everything back at its old name, nothing left where it was and nothing given up on: nothing
     // to undo, and nothing on record would be lost with it.
     let nothing_left = missing.is_empty() && !b.given_up && b.items.iter().zip(&b.at).all(|(it, a)| *a == it.from);
-    // Partly undone (RVC2-8): an undo that leaves items still to undo while others are back at
-    // their old names, by the journal, an item out of reach included (RVC5-2). Not an item given
+    // Partly undone: an undo that leaves items still to undo while others are back at
+    // their old names, by the journal, an item out of reach included. Not an item given
     // up on.
     let back = undone_count(&b) > 0;
     b.state = match (r.again, renaming) {
         (true, true) => State::Running,
         (true, false) => State::Undoing,
         (false, true) => State::Done,
-        // Given up (RVC5): undone but for what it gave up on, which History counts on its own
+        // Given up: undone but for what it gave up on, which History counts on its own
         // (with nothing undone too: what is left is given up on, nothing is still to undo).
         (false, false) if give_up => State::Undone,
         (false, false) if finish && unreached.is_empty() => State::Undone,

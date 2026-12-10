@@ -31,7 +31,7 @@ pub enum Status {
     /// Ok, but a date taken was asked for and the modified date stood in.
     Fallback,
     /// Ok, but a date taken was asked for and the file is online-only, so it was not opened
-    /// (that would download it): the modified date stood in (X15WFS-3).
+    /// (that would download it): the modified date stood in.
     Online,
 }
 
@@ -309,7 +309,7 @@ impl Worker {
                 // The view's order, kept while the listing and the view stay the same (sorting
                 // 20 000 names is most of a preview's cost; typing in a step changes neither).
                 // Keyed by the listing itself (held, compared by pointer): an address alone can
-                // be a new listing's once the old one is freed (C33).
+                // be a new listing's once the old one is freed.
                 let mut cache: Option<(Arc<Listing>, ViewOpts, Arc<Vec<u32>>)> = None;
                 loop {
                     let job = {
