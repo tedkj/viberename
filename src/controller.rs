@@ -532,8 +532,10 @@ impl App {
             rx,
             wake: deps.wake,
             worker,
-            // Overlaps between batches judged by the folders the paths reach.
-            journal: Arc::new(Journal::new(deps.journal).with_canon(crate::cli::window_canonical_batch)),
+            // Overlaps between batches judged by the folders the paths reach. A read-only portable
+            // copy renames nothing, so it keeps no journal at all: even reading one opens its files
+            // (whether a batch runs), and its folder may lead elsewhere through a link.
+            journal: Arc::new(if matches!(deps.mode, Mode::ReadOnly { .. }) { Journal::held(deps.journal, None) } else { Journal::new(deps.journal).with_canon(crate::cli::window_canonical_batch) }),
             store: deps.prefs,
             pick: deps.pick_folder,
             copy: deps.copy,
@@ -1612,6 +1614,10 @@ impl App {
         }
         let Some(p) = self.fresh_preview() else { return };
         if !p.clean() {
+            return;
+        }
+        if matches!(self.mode, Mode::ReadOnly { .. }) {
+            self.toast("Portable, read-only: nothing can be renamed, because Undo needs its journal beside the exe.", ToastKind::Info);
             return;
         }
         let l = &p.listing;

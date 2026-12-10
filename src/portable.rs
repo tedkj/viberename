@@ -155,12 +155,13 @@ pub fn strip_verbatim(units: &[u16]) -> PathBuf {
 }
 
 /// The mode for an exe at `exe` (its final path). The window's alone: it writes a probe file.
+/// A link at `VibeRename-data` makes the copy read-only: nothing is written through it.
 pub fn detect(exe: &Path) -> Mode {
     let Some(dir) = exe.parent().map(Path::to_path_buf) else { return Mode::Installed };
     if !(has_marker(&dir) || on_removable(exe)) {
         return Mode::Installed;
     }
-    if writable(&dir) { Mode::Portable { dir } } else { Mode::ReadOnly { dir } }
+    if writable(&dir) && !data_root_is_link(&dir) { Mode::Portable { dir } } else { Mode::ReadOnly { dir } }
 }
 
 /// Whether the exe at `exe` (its final path) runs portable, decided without writing anything:
