@@ -61,7 +61,7 @@ but the presets when the local data is.
 > VibeRename-cli.exe plan "C:\Photos\Trip" --steps "[{\"kind\":\"replace\",\"find\":\"IMG_\",\"with\":\"Trip-\"}]" --filter "*.jpg"
 {
   "app": "viberename",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "contract": 2,
   "elevated": false,
   "command": "plan",
@@ -120,7 +120,7 @@ running after the terminal closes. `stop <run id>` ends it. With `--out <file> -
 old file is gone once the run starts.
 
 The command line's shared plumbing (`cli_guard`, `cli_core` and `cli_runs`) is the
-`vibeware-cli` library, the same for every VibeWare app. Not every app uses every part of it.
+[`vibeware-cli`](https://github.com/tedkj/vibeware-cli) library, the same for every VibeWare app. Not every app uses every part of it.
 
 ## What it touches on your PC
 
@@ -158,7 +158,7 @@ certificate's name): right-click the file, Properties › Digital Signatures. Co
 installer's SHA-256 with the one on the release page:
 
 ```powershell
-Get-FileHash .\VibeRename_0.2.3_x64-setup.exe
+Get-FileHash .\VibeRename_0.2.4_x64-setup.exe
 ```
 
 Builds are not reproducible yet. The hash and the signature show that your download is the
