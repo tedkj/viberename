@@ -603,8 +603,14 @@ impl App {
         }
         self.refresh_history();
         self.push_status();
-        if self.store.broken() {
+        // A read-only copy writes nothing, so it promises no file either.
+        let read_only = self.store.is_memory_only();
+        if self.store.broken() && read_only {
+            self.toast("prefs.json could not be read: the settings are back to their defaults", ToastKind::Error);
+        } else if self.store.broken() {
             self.toast("prefs.json could not be read: the settings are back to their defaults, and the old file will be kept as prefs.json.broken", ToastKind::Error);
+        } else if self.store.blind() && read_only {
+            self.toast("prefs.json could not be read just now: the settings show their defaults", ToastKind::Error);
         } else if self.store.blind() {
             self.toast("prefs.json could not be read just now: the settings show their defaults, and your changes go into it once it can be read", ToastKind::Error);
         }

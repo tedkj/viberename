@@ -165,6 +165,13 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
         Store { memory_only: true, ..Store::new(path) }
     }
 
+    /// A store that reads nothing and never writes: defaults at start, changes kept until the
+    /// window closes (a portable copy whose settings folder leads elsewhere through a link, which
+    /// is never followed, not even to read).
+    pub fn blank() -> Store<T> {
+        Store::memory_only(PathBuf::new())
+    }
+
     pub fn is_memory_only(&self) -> bool {
         self.memory_only
     }
@@ -183,9 +190,9 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
     }
 
     /// The prefs at start: defaults when missing, garbled (noted, `broken`) or unreadable now
-    /// (noted, `blind`). Reads only.
+    /// (noted, `blind`). Reads only; a `blank` store reads nothing.
     pub fn load(&self) -> T {
-        let r = std::fs::read(&self.path);
+        let r = if self.path.as_os_str().is_empty() { Err(std::io::ErrorKind::NotFound.into()) } else { std::fs::read(&self.path) };
         self.blind.store(matches!(&r, Err(e) if e.kind() != std::io::ErrorKind::NotFound), Ordering::Relaxed);
         let v = match r {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {

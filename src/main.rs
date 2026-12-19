@@ -83,9 +83,8 @@ fn main() -> Result<(), slint::PlatformError> {
     // old binding is gone (`dev_probe`).
     #[cfg(feature = "dev-hooks")]
     let paths = dev_probe(paths);
-    // Locked: the command line writes presets into the same file (`presets save` / `delete`).
-    // A portable copy whose folder cannot be written reads its saved settings and writes nothing.
-    let prefs = if matches!(mode, viberename::portable::Mode::ReadOnly { .. }) { viberename::prefs::Store::memory_only(paths.config.join("prefs.json")) } else { viberename::prefs::Store::new(paths.config.join("prefs.json")).locked() };
+    // Locked, or in memory for a read-only portable copy (`window_store`).
+    let prefs = viberename::window_store(&mode, &paths.config);
     let ui = viberename::window(prefs.clone())?;
     // The one place that names the real release-list fetcher (tests/pe.rs checks it): every test
     // hands the controller a fake, so no test goes online. This exe's unit-test build has no

@@ -117,6 +117,19 @@ impl Prefs {
     }
 }
 
+/// The window's settings store for a copy in `mode` whose settings folder is `config`. Locked: the
+/// command line writes presets into the same file (`presets save` / `delete`). A portable copy
+/// whose folder cannot be written reads its saved settings and writes nothing; one whose
+/// `VibeRename-data`, or its `config` or `local`, is a link reads nothing either, so nothing
+/// is opened through the link.
+pub fn window_store(mode: &portable::Mode, config: &std::path::Path) -> prefs::Store<Prefs> {
+    match mode {
+        portable::Mode::ReadOnly { dir } if portable::data_root_is_link(dir) => prefs::Store::blank(),
+        portable::Mode::ReadOnly { .. } => prefs::Store::memory_only(config.join("prefs.json")),
+        _ => prefs::Store::new(config.join("prefs.json")).locked(),
+    }
+}
+
 /// The window with its basics wired: theme, About, copying. The controller adds the rest (the
 /// theme toggle and its saving among them).
 pub fn window(prefs: prefs::Store<Prefs>) -> Result<AppWindow, slint::PlatformError> {

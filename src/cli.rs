@@ -563,6 +563,15 @@ pub fn execute(args: &[OsString], env: &mut Env) -> (String, i32) {
         if needs_off_pc(call.parsed(), config_off, local_off) {
             return core::Outcome::fail(profile_off_pc());
         }
+        // A portable copy whose data folder, or its config or local, is a link: every command
+        // that reads or writes them is refused, naming the link, as the window then reads and
+        // writes nothing there (an --out the rules refuse was refused before this, as always).
+        if uses_own_folders(call.parsed())
+            && let Some(dir) = call_env.portable.as_deref().filter(|d| crate::portable::data_root_is_link(d))
+        {
+            let d = data_link_refusal(dir);
+            return core::Outcome { result: d.result, error: d.error.map(|e| *e) };
+        }
         let mut out = body(call, &mut call_env);
         // WISHLIST SOFTEN: a command that did its job without the window's settings says so; one
         // that was refused says so too (the refusal it explains best: a folder on a server known
@@ -723,9 +732,22 @@ fn make_data_root(env: &Env) -> Result<(), Doc> {
         return Err(Doc::fail("io", format!("VibeRename-data beside the exe could not be made ({}), so nothing was done.", core::os_words(&e))).also("path", path_j(&root)));
     }
     if crate::portable::data_root_is_link(dir) {
-        return Err(Doc::fail("refused", "VibeRename-data beside the exe leads elsewhere through a link, which the command line never follows, so nothing was done.".into()).also("state", "link").also("path", path_j(&root)));
+        return Err(data_link_refusal(dir));
     }
     Ok(())
+}
+
+/// A portable copy whose `VibeRename-data`, or its `config` or `local`, is a link: refused,
+/// naming the folder that is the link (state link).
+fn data_link_refusal(dir: &Path) -> Doc {
+    let link = crate::portable::data_link(dir).unwrap_or_else(|| dir.join(crate::portable::DATA));
+    let named = link.strip_prefix(dir).unwrap_or(&link).display().to_string();
+    Doc::fail("refused", format!("{named} beside the exe leads elsewhere through a link, which the command line never follows, so nothing was done.")).also("state", "link").also("path", path_j(&link))
+}
+
+/// Whether the command reads or writes VibeRename's own folders: every one but help and version.
+fn uses_own_folders(p: &core::Parsed) -> bool {
+    matches!(p.name(), "plan" | "apply" | "undo" | "recover" | "history" | "presets" | "status" | "stop" | "runs")
 }
 
 /// The app's own folders kept off this PC (a profile on a server): never opened, so judged by
