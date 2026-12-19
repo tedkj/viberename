@@ -1641,6 +1641,11 @@ impl App {
         let label = self.source_label();
         let j = self.journal.clone();
         self.run(op, move |progress| {
+            // A batch cut short over these items (Later at start) is settled first: a rename over
+            // them now could make its recovery rename the wrong files.
+            if apply::interrupted_over(&j, &renames) {
+                return Err("An interrupted rename of these items must be finished or rolled back first".into());
+            }
             // The preview is a plan: an item changed since stays out, with its reason.
             let verdicts = apply::changed_since(&renames, &seen);
             let mut stale = Vec::new();

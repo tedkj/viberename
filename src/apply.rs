@@ -2005,6 +2005,36 @@ pub fn touches(b: &Batch, paths: &HashSet<String>) -> bool {
     overlaps(&touched(b), paths)
 }
 
+/// Whether a batch cut short (no process running it now) touches the items of these renames:
+/// a name it may have one under, before or after, or a folder of one (`touches`), by the text and
+/// in the journal's canonical form. The window's Rename asks it, as the command line's apply does
+/// (`blocking` in src/cli.rs): a rename over the items of a batch cut short would put other
+/// files under the names its recovery looks for, and without file ids (FAT, exFAT) that recovery
+/// would then rename those files.
+pub fn interrupted_over(j: &Journal, renames: &[Rename]) -> bool {
+    let open = j.unfinished();
+    let items: Vec<Item> = renames.iter().filter(|r| r.from != r.to).map(|r| Item { dir: r.dir.clone(), from: r.from.clone(), to: r.to.clone(), is_dir: r.is_dir, temp: None, id: None, given_up: false, stamp: None }).collect();
+    if open.is_empty() || items.is_empty() {
+        return false;
+    }
+    // These renames as a batch under way: every name each item has before and after, in its
+    // folder and where a renamed folder above takes it.
+    let n = items.len();
+    let at: Vec<String> = items.iter().map(|i| i.from.clone()).collect();
+    let roots = roots_of(&items);
+    let mine = Batch { id: String::new(), time: 0, folder: String::new(), state: State::Running, items, at, failed: HashMap::new(), done: vec![false; n], boot: 0, roots, partly: false, given_up: false, waiting: None, spellings: Vec::new() };
+    let mut cache = CanonCache::new();
+    let text = touched(&mine);
+    let canon = j.canonical_with(&mine, &mut cache).map(|c| touched(&c));
+    open.iter().any(|b| {
+        overlaps(&touched(b), &text)
+            || match (&canon, j.canonical_with(b, &mut cache)) {
+                (Some(m), Some(c)) => overlaps(m, &touched(&c)),
+                _ => false,
+            }
+    })
+}
+
 /// Folder `dir` does not answer now (a drive unplugged, a share down), told from one that is
 /// gone. It is not a folder now, and either no folder above it answers (the drive or
 /// share itself is away) or the nearest one that does still holds its name without it being
