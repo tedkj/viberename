@@ -129,7 +129,9 @@ The command line's shared plumbing (`cli_guard`, `cli_core` and `cli_runs`) is t
   renames in `%LOCALAPPDATA%\com.tedkj.viberename` (with the command line's plans, for 30 days,
   and its background runs). Run from a USB stick (or with a file named `portable` next to the
   exe) it keeps all of that in `VibeRename-data` beside the exe instead, and a last folder on the
-  stick follows the stick to another drive letter. VibeRename itself then writes nothing to the PC's
+  stick follows the stick to another drive letter. A copy on the drive that holds Windows or your
+  AppData folder is never taken for a stick: only a file named `portable` makes it portable.
+  VibeRename itself then writes nothing to the PC's
   profile or registry, but Windows still records that a program ran (Prefetch, recent-programs
   lists). Undo stops safely, renaming nothing, when the renamed files are not where it left them
   (on another PC, or on the stick under another letter).
