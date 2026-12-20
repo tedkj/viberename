@@ -768,6 +768,16 @@ impl App {
                 });
             }};
         }
+        // Closing while a rename, undo or recovery runs would end the process between two items,
+        // some under new names, some under temporary ones, with nothing said until the next start:
+        // the window stays open, and a toast says why.
+        {
+            let w = w.clone();
+            ui.window().on_close_requested(move || match w.upgrade() {
+                Some(a) if !a.may_close() => slint::CloseRequestResponse::KeepWindowShown,
+                _ => slint::CloseRequestResponse::HideWindow,
+            });
+        }
         on!(on_toggle_theme, |a| a.toggle_theme());
         on_ret!(on_copy_text, false, |a, t: SharedString| a.copy_text(&t));
         on!(on_toast_action, |a, id: i32| a.toast_action(id));
@@ -1709,6 +1719,19 @@ impl App {
             }
             renamed(apply::rename(&j, &label, &go, &mut apply::ByHandle::new(), progress), stale)
         });
+    }
+
+    /// Whether the window may close now: not while a rename, undo or recovery runs (a toast says
+    /// so; the person closes it once that is done).
+    pub fn may_close(self: &Rc<Self>) -> bool {
+        let verb = match self.st.borrow().busy {
+            None => return true,
+            Some(Op::Undo) => "undoing",
+            Some(Op::Recover { .. }) => "recovering",
+            Some(Op::Rename { .. }) => "renaming",
+        };
+        self.toast(format!("VibeRename is still {verb}: close it when that is done."), ToastKind::Info);
+        false
     }
 
     /// Run a journaled operation on its own thread; `Finished` brings the report back.
