@@ -374,33 +374,36 @@ pub fn volume_serial(dir: &Path) -> Volume {
 /// A folder typed as `\\?\X:\...` or `\\.\X:\...` is judged by its letter like `X:\...`: that
 /// form names no server. None for any other path (a mapped or network drive letter, a `\\` path
 /// that names a server or a device, a CD) and when the drive cannot be asked now (no disk in it).
-/// An answer is kept for the rest of the session.
+/// Asked anew every time, nothing kept: another volume may have the letter by the next time (a
+/// camera card put in where a USB disk was).
 pub fn drive_keeps_ids(path: &Path) -> Option<bool> {
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    drive_keeps_ids_by(path, &mut file_system_of)
+}
+
+/// `drive_keeps_ids`, with `fs_of` naming the file system on a drive's root (`X:\`, NUL-terminated).
+fn drive_keeps_ids_by(path: &Path, fs_of: &mut dyn FnMut(&[u16]) -> Option<String>) -> Option<bool> {
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
-    static ASKED: std::sync::Mutex<Vec<(u8, bool)>> = std::sync::Mutex::new(Vec::new());
     let s = path.as_os_str().to_string_lossy();
     let plain = Path::new(s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")).unwrap_or(&s));
     if !matches!(drive_type(plain)?, DRIVE_REMOVABLE | DRIVE_FIXED) {
         return None;
     }
     let letter = plain.as_os_str().as_encoded_bytes()[0].to_ascii_uppercase();
-    if let Some(&(_, kept)) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(l, _)| *l == letter) {
-        return Some(kept);
-    }
     let root: Vec<u16> = format!("{}:\\", letter as char).encode_utf16().chain(std::iter::once(0)).collect();
+    let fs = fs_of(&root)?;
+    Some(fs.eq_ignore_ascii_case("NTFS") || fs.eq_ignore_ascii_case("ReFS"))
+}
+
+/// The name of the file system on drive root `root` (NUL-terminated), with one
+/// GetVolumeInformationW; None when the drive cannot be asked now (no disk in it).
+fn file_system_of(root: &[u16]) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
     let mut name = [0u16; 64];
     // SAFETY: a NUL-terminated root and a buffer of the length given; only the file system's name
     // is asked for.
     let ok = unsafe { GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), name.as_mut_ptr(), name.len() as u32) } != 0;
-    if !ok {
-        return None;
-    }
-    let fs = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]);
-    let kept = fs.eq_ignore_ascii_case("NTFS") || fs.eq_ignore_ascii_case("ReFS");
-    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((letter, kept));
-    Some(kept)
+    ok.then(|| String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]))
 }
 
 /// A path that names a server by its text (`\\server\share`, `\\?\UNC\...`, any `\\` form but a
