@@ -2774,9 +2774,21 @@ fn same_as_saved(plan: &PlanFile, d: &Derived) -> Result<Vec<J>, Doc> {
     if no_id {
         return Err(Doc::fail("refused", "That plan is damaged or was changed by hand (a row or folder lacks the file id VibeRename records on this drive), so nothing was renamed.".into()).also("state", "damaged"));
     }
+    // A folder row a Date step on the date taken renamed was saved by 0.2.5 with a file's flag and
+    // note for the modified date standing in; a folder now takes its modified date without them.
+    // Such a row is read as it is made now, so a plan 0.2.5 made still applies.
+    fn flag_note(i: &SavedItem) -> (Option<&str>, &str) {
+        let before = matches!(
+            (i.flag.as_deref(), i.note.as_str()),
+            (Some("no_exif"), "No date taken in this file: its modified date was used")
+                | (Some("link"), "A link: not opened for a date taken, as that would open what it leads to, so its modified date was used")
+                | (Some("online_only"), "Online-only (kept in the cloud): not opened, since that would download it, so its modified date was used")
+        );
+        if i.is_dir && i.status == "rename" && before { (None, "") } else { (i.flag.as_deref(), i.note.as_str()) }
+    }
     let same = |a: &SavedItem, b: &SavedItem| {
         let file = |i: &SavedItem| if i.is_dir { (0, 0) } else { (i.size, i.modified) };
-        a.dir == b.dir && a.final_dir == b.final_dir && a.from == b.from && a.to == b.to && a.is_dir == b.is_dir && a.status == b.status && a.id == b.id && a.lossy == b.lossy && a.flag == b.flag && a.note == b.note && file(a) == file(b)
+        a.dir == b.dir && a.final_dir == b.final_dir && a.from == b.from && a.to == b.to && a.is_dir == b.is_dir && a.status == b.status && a.id == b.id && a.lossy == b.lossy && flag_note(a) == flag_note(b) && file(a) == file(b)
     };
     let mut differ: Vec<J> = Vec::new();
     // A folder that is not the one the plan was made in (its identity now), named first.
