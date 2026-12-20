@@ -151,7 +151,8 @@ pub fn stat(path: &Path) -> std::io::Result<Found> {
     use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW};
     let s = path.to_string_lossy();
-    if s.contains(['*', '?']) {
+    // The `?` of a leading `\\?\` (a folder typed or saved in that form) is not a wildcard.
+    if s.strip_prefix("\\\\?\\").unwrap_or(&s).contains(['*', '?']) {
         return Err(std::io::Error::from_raw_os_error(123)); // a wildcard would list, not look
     }
     let p = long(path);
