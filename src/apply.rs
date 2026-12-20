@@ -367,11 +367,20 @@ impl Stamp {
     /// known, else by its kind alone (the caller checks the kind).
     pub fn fits(&self, is_dir: bool, size: u64, modified: u64, created: u64) -> bool {
         if is_dir {
-            self.created == 0 || created == 0 || self.created == created
+            self.created == 0 || created == 0 || same_time(self.created, created)
         } else {
-            self.size == size && self.modified == modified
+            self.size == size && same_time(self.modified, modified)
         }
     }
+}
+
+/// The same time, or one a whole number of quarter hours away, up to 26 hours: FAT keeps local
+/// time, which Windows reads with the offset in force now, so after a clock change (summer time,
+/// another time zone) every time on a FAT drive reads that much off.
+fn same_time(a: u64, b: u64) -> bool {
+    const QUARTER: u64 = 15 * 60 * 10_000_000;
+    let d = a.abs_diff(b);
+    d % QUARTER == 0 && d <= 26 * 4 * QUARTER
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
