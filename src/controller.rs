@@ -279,6 +279,15 @@ pub struct App {
 /// What Windows records of any program it runs: said where portable mode is (the chip's tip).
 const PORTABLE_TRACE: &str = "Nothing goes to this PC's profile or registry, but Windows still records that a program ran (Prefetch, recent-programs lists).";
 
+/// A path that names a server by its text (`\\server\share`, `\\?\UNC\...`, any `\\` form but a
+/// drive's own `\\?\C:\...`): opening it asks that server, with the person's Windows sign-in.
+fn names_server(p: &Path) -> bool {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let Some(rest) = s.strip_prefix("\\\\") else { return false };
+    let drive = |r: &str| matches!(r.as_bytes(), [l, b':', ..] if l.is_ascii_alphabetic());
+    !rest.strip_prefix("?\\").or_else(|| rest.strip_prefix(".\\")).is_some_and(drive)
+}
+
 fn key_is(text: &str, k: Key) -> bool {
     let c: char = k.into();
     text.chars().eq(std::iter::once(c))
@@ -612,6 +621,13 @@ impl App {
             let st = self.st.borrow();
             (st.prefs.folder.as_deref().and_then(|f| self.resolve_folder(f)), st.prefs.subfolders)
         };
+        // A portable copy's prefs.json is on the stick, where whoever had it could write: a last
+        // folder on a network share is not opened at start, which would sign in to that server
+        // before any click. The person opens it again when it is theirs.
+        let (folder, share) = match folder {
+            Some(f) if self.mode.portable() && names_server(&f) => (None, Some(f)),
+            f => (f, None),
+        };
         self.push_steps(true);
         self.push_presets();
         self.push_view();
@@ -620,6 +636,9 @@ impl App {
             self.load(Source::Folder { path: f, subfolders });
             let mut st = self.st.borrow_mut();
             st.quiet_seq = st.load_seq;
+        }
+        if let Some(f) = share {
+            self.toast(format!("The last folder, {}, is on a network share, so this portable copy did not open it at start. Open it again if it is yours.", f.display()), ToastKind::Info);
         }
         // Batches cut short, then the history. One that cannot be read is said, never guessed.
         let (open, bad) = self.journal.at_start();
