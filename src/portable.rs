@@ -210,8 +210,8 @@ pub fn strip_verbatim(units: &[u16]) -> PathBuf {
 }
 
 /// The mode for an exe at `exe` (its final path). The window's alone: it writes a probe file.
-/// A link at `VibeRename-data`, or as its `config` or `local`, makes the copy read-only: nothing
-/// is read or written through it (`crate::window_store`).
+/// A link at `VibeRename-data`, as its `config` or `local`, or as `local\journal`, makes the copy
+/// read-only: nothing is read or written through it (`crate::window_store`).
 pub fn detect(exe: &Path) -> Mode {
     let Some(dir) = exe.parent().map(Path::to_path_buf) else { return Mode::Installed };
     if !(has_marker(&dir) || on_removable(exe)) {
@@ -243,23 +243,26 @@ pub fn make_data_root(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Whether `<dir>\VibeRename-data`, or `config` or `local` right under it, is a link (a junction
-/// or a symbolic link). The shared library takes no link from the data folder down, but
+/// Whether `<dir>\VibeRename-data`, `config` or `local` right under it, or `local\journal`, is a
+/// link (a junction or a symbolic link). The shared library takes no link from the data folder down, but
 /// `VibeRename-data` sits above it, where the library goes through a junction to a local disk (a
 /// profile moved by one works), and the window reads and writes its settings and journal by plain
-/// paths, which follow any of the three: so the window and the command line refuse such a link
+/// paths, which follow any of them: so the window and the command line refuse such a link
 /// themselves, or anyone holding the stick could send their writes into another folder.
 pub fn data_root_is_link(dir: &Path) -> bool {
     data_link(dir).is_some()
 }
 
-/// The link `data_root_is_link` found: `<dir>\VibeRename-data` itself, or `config` or `local`
-/// right under it. None when all three are folders or missing.
+/// The link `data_root_is_link` found: `<dir>\VibeRename-data` itself, `config` or `local` right
+/// under it, or `local\journal`, which the window reads at start by a plain path. None when all
+/// four are folders or missing.
 pub fn data_link(dir: &Path) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let data = dir.join(DATA);
-    [data.clone(), data.join("config"), data.join("local")].into_iter().find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0))
+    [data.clone(), data.join("config"), data.join("local"), data.join("local").join("journal")]
+        .into_iter()
+        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0))
 }
 
 /// The drive letter a path is on (`C` for `C:\x`), None for a share or anything else.

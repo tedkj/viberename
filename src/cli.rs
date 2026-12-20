@@ -562,7 +562,7 @@ pub fn execute(args: &[OsString], env: &mut Env) -> (String, i32) {
         if needs_off_pc(call.parsed(), config_off, local_off) {
             return core::Outcome::fail(profile_off_pc());
         }
-        // A portable copy whose data folder, or its config or local, is a link: every command
+        // A portable copy whose data folder, its config or local, or local\journal, is a link: every command
         // that reads or writes them is refused, naming the link, as the window then reads and
         // writes nothing there (an --out the rules refuse was refused before this, as always).
         if uses_own_folders(call.parsed())
@@ -736,7 +736,7 @@ fn make_data_root(env: &Env) -> Result<(), Doc> {
     Ok(())
 }
 
-/// A portable copy whose `VibeRename-data`, or its `config` or `local`, is a link: refused,
+/// A portable copy whose `VibeRename-data`, its `config` or `local`, or `local\journal`, is a link: refused,
 /// naming the folder that is the link (state link).
 fn data_link_refusal(dir: &Path) -> Doc {
     let link = crate::portable::data_link(dir).unwrap_or_else(|| dir.join(crate::portable::DATA));
