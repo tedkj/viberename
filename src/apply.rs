@@ -1833,20 +1833,37 @@ pub struct Summary {
     pub left: bool,
     /// Why it cannot be undone now (None: it can).
     pub blocked: Option<String>,
-    /// It carries what VibeRename records of every rename it makes (`tied`).
+    /// It proves itself by what can be checked now (`tied`); true when `summaries` was not asked
+    /// to check (only a portable copy's window asks).
     pub tied: bool,
     /// The folders its items are in by its roots (`places`), whatever its place's label says.
     pub places: Vec<PathBuf>,
 }
 
-/// Whether batch `b` carries what VibeRename itself records of every rename it makes: at least
-/// one root, each with its folder's identity (volume serial and file id) or its volume's serial,
-/// and each item with its file id or, where the drive keeps none, its size and time (`stamp`). A
-/// batch without them cannot be tied to the folders it names on this PC. Anyone who held a stick
-/// can write a portable copy's journal, so the window shows such a batch there with where its
-/// items are, and acts on it only when it is picked by hand (src/controller.rs).
+/// Whether batch `b` proves itself by what can be checked now, as VibeRename records every rename
+/// it makes: at least one root; where a folder's volume keeps file ids now (NTFS, ReFS), each root
+/// there with its folder's identity and each item there with its file id, which Undo and recovery
+/// prove before anything is touched (a volume serial or a stamp proves nothing there: anyone can
+/// copy a serial, and a folder's stamp with no creation time fits any folder); where it keeps
+/// none (FAT, exFAT), a root's identity or its volume's serial, and an item's file id or stamp. A
+/// folder that cannot be asked now (its drive away, or on a server, which is never asked here)
+/// proves nothing. Anyone who held a stick can write a portable copy's journal, so the window
+/// shows a batch there that is not tied with where its items are, and acts on it only when it is
+/// picked by hand (src/controller.rs).
 pub fn tied(b: &Batch) -> bool {
-    !b.roots.is_empty() && b.roots.iter().all(|r| r.id.is_some() || r.serial.is_some()) && b.items.iter().all(|it| it.id.is_some() || it.stamp.is_some())
+    let mut asked: HashMap<String, Option<bool>> = HashMap::new();
+    let mut ids_kept = |d: &Path| *asked.entry(plan::key(d)).or_insert_with(|| if fsx::names_server(d) { None } else { fsx::keeps_ids(d) });
+    !b.roots.is_empty()
+        && b.roots.iter().all(|r| match ids_kept(&r.dir) {
+            Some(true) => r.id.is_some(),
+            Some(false) => r.id.is_some() || r.serial.is_some(),
+            None => false,
+        })
+        && b.items.iter().all(|it| match ids_kept(&it.dir) {
+            Some(true) => it.id.is_some(),
+            Some(false) => it.id.is_some() || it.stamp.is_some(),
+            None => false,
+        })
 }
 
 /// The folders batch `b` renamed in, as its roots say (its items' folders in a journal from
@@ -1881,8 +1898,9 @@ fn undone_count(b: &Batch) -> usize {
     (0..b.items.len()).filter(|&i| b.done.get(i) == Some(&true) && b.at[i] == b.items[i].from && !b.items[i].given_up).count()
 }
 
-/// The finished batches, newest first, read once.
-pub fn summaries(j: &Journal) -> Vec<Summary> {
+/// The finished batches, newest first, read once. `tie`: check whether each proves itself
+/// (`tied`), which asks its folders' drives.
+pub fn summaries(j: &Journal, tie: bool) -> Vec<Summary> {
     // Over every batch, so an unfinished newer one blocks what it touched.
     let all: Vec<Batch> = j.all();
     // Each batch put in canonical form at most once for all the comparisons (the window's form
@@ -1919,7 +1937,7 @@ pub fn summaries(j: &Journal) -> Vec<Summary> {
                 given_up_at,
                 left: b.state != State::Undone && (0..b.items.len()).any(|k| b.to_undo(k)),
                 blocked: blocked(&all, i, &|id| j.live(id), &canon_of),
-                tied: tied(b),
+                tied: !tie || tied(b),
                 places: places(b),
             }
         })

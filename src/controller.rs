@@ -5,6 +5,7 @@
 
 use crate::apply::{self, Journal, Report, Summary};
 use crate::check::{Dot, Fetched, Local, Release, Rows};
+use crate::fsx::names_server;
 use crate::portable::Mode;
 use crate::preview::{Job, Preview, Status, Worker};
 use crate::rules::{self, At, CaseMode, Compiled, DateSource, ExtMode, Place, RemoveMode, Rule, Scope, Spaces, Step};
@@ -278,15 +279,6 @@ pub struct App {
 
 /// What Windows records of any program it runs: said where portable mode is (the chip's tip).
 const PORTABLE_TRACE: &str = "Nothing goes to this PC's profile or registry, but Windows still records that a program ran (Prefetch, recent-programs lists).";
-
-/// A path that names a server by its text (`\\server\share`, `\\?\UNC\...`, any `\\` form but a
-/// drive's own `\\?\C:\...`): opening it asks that server, with the person's Windows sign-in.
-fn names_server(p: &Path) -> bool {
-    let s = p.to_string_lossy().replace('/', "\\");
-    let Some(rest) = s.strip_prefix("\\\\") else { return false };
-    let drive = |r: &str| matches!(r.as_bytes(), [l, b':', ..] if l.is_ascii_alphabetic());
-    !rest.strip_prefix("?\\").or_else(|| rest.strip_prefix(".\\")).is_some_and(drive)
-}
 
 fn key_is(text: &str, k: Key) -> bool {
     let c: char = k.into();
@@ -1747,6 +1739,7 @@ impl App {
         self.push_status();
         let send = self.send();
         let j = self.journal.clone();
+        let tie = self.mode.portable();
         std::thread::spawn(move || {
             let mut last = Instant::now();
             let mut progress = |done: usize, total: usize| {
@@ -1756,7 +1749,7 @@ impl App {
                 }
             };
             let result = work(&mut progress);
-            let history = apply::summaries(&j);
+            let history = apply::summaries(&j, tie);
             send(Msg::Finished { op, result, history });
         });
     }
@@ -1873,8 +1866,9 @@ impl App {
     fn refresh_history(self: &Rc<Self>) {
         let send = self.send();
         let j = self.journal.clone();
+        let tie = self.mode.portable();
         self.st.borrow_mut().history_loaded = false;
-        std::thread::spawn(move || send(Msg::History(apply::summaries(&j))));
+        std::thread::spawn(move || send(Msg::History(apply::summaries(&j, tie))));
     }
 
     /// The batch Ctrl+Z undoes: the newest one with something left to undo, when it can be undone.

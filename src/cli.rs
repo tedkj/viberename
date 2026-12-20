@@ -3649,7 +3649,7 @@ fn history_cmd(p: &core::Parsed, env: &Env) -> Result<Doc, Doc> {
     let j = journal(env, false)?;
     let limit = limit(p, BATCHES_LIMIT);
     let all = p.flag("--all");
-    let summaries: HashMap<String, apply::Summary> = apply::summaries(&j).into_iter().map(|s| (s.id.clone(), s)).collect();
+    let summaries: HashMap<String, apply::Summary> = apply::summaries(&j, false).into_iter().map(|s| (s.id.clone(), s)).collect();
     let mut rows: Vec<J> = Vec::new();
     // Newest first, as the journal lists them; read once each (an unfinished one's `live` opens
     // its log, once).

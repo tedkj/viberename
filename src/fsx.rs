@@ -344,6 +344,36 @@ pub fn volume_serial(dir: &Path) -> Volume {
     Volume::Unopened
 }
 
+/// Whether the volume `dir` is on keeps file ids now (NTFS, ReFS; not FAT or exFAT), asked of the
+/// nearest folder on its way up that opens, as `volume_serial` goes. None when nothing on the way
+/// up opens or its volume cannot be asked: unknown.
+pub fn keeps_ids(dir: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetVolumeInformationByHandleW};
+    const FILE_SUPPORTS_OPEN_BY_FILE_ID: u32 = 0x0100_0000;
+    let mut p = Some(dir);
+    while let Some(d) = p {
+        if let Ok(f) = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(d)) {
+            let mut flags = 0u32;
+            // SAFETY: an open handle; only the flags are asked for.
+            let ok = unsafe { GetVolumeInformationByHandleW(f.as_raw_handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) } != 0;
+            return ok.then_some(flags & FILE_SUPPORTS_OPEN_BY_FILE_ID != 0);
+        }
+        p = d.parent();
+    }
+    None
+}
+
+/// A path that names a server by its text (`\\server\share`, `\\?\UNC\...`, any `\\` form but a
+/// drive's own `\\?\C:\...`): opening it asks that server, with the person's Windows sign-in.
+pub fn names_server(p: &Path) -> bool {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let Some(rest) = s.strip_prefix("\\\\") else { return false };
+    let drive = |r: &str| matches!(r.as_bytes(), [l, b':', ..] if l.is_ascii_alphabetic());
+    !rest.strip_prefix("?\\").or_else(|| rest.strip_prefix(".\\")).is_some_and(drive)
+}
+
 /// Does folder `dir` open, a link or mount point on the way followed (`volume_serial`'s test)? One
 /// whose volume is away does not, though its entry may still read as a folder.
 pub fn opens(dir: &Path) -> bool {
