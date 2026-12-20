@@ -1845,14 +1845,22 @@ pub struct Summary {
 /// there with its folder's identity and each item there with its file id, which Undo and recovery
 /// prove before anything is touched (a volume serial or a stamp proves nothing there: anyone can
 /// copy a serial, and a folder's stamp with no creation time fits any folder); where it keeps
-/// none (FAT, exFAT), a root's identity or its volume's serial, and an item's file id or stamp. A
-/// folder that cannot be asked now (its drive away, or on a server, which is never asked here)
-/// proves nothing. Anyone who held a stick can write a portable copy's journal, so the window
-/// shows a batch there that is not tied with where its items are, and acts on it only when it is
-/// picked by hand (src/controller.rs).
+/// none (FAT, exFAT), a root's identity or its volume's serial, and an item's file id or stamp.
+/// Whether a volume keeps ids is asked of each root's drive by its letter alone
+/// (`fsx::drive_keeps_ids`), never by opening a folder of the batch, and an item takes its root's
+/// answer (`sound` keeps every item under its own volume's root). A root that gives no answer (a
+/// mapped or network drive, a `\\` path, a drive that cannot be asked now) proves nothing. Anyone
+/// who held a stick can write a portable copy's journal, so the window shows a batch there that
+/// is not tied with where its items are, and acts on it only when it is picked by hand
+/// (src/controller.rs). It may wait on a drive: never asked on the window's thread.
 pub fn tied(b: &Batch) -> bool {
-    let mut asked: HashMap<String, Option<bool>> = HashMap::new();
-    let mut ids_kept = |d: &Path| *asked.entry(plan::key(d)).or_insert_with(|| if fsx::names_server(d) { None } else { fsx::keeps_ids(d) });
+    tied_by(b, &mut fsx::drive_keeps_ids)
+}
+
+/// `tied`, with `keeps` saying whether a root's volume keeps file ids (asked once per root).
+fn tied_by(b: &Batch, keeps: &mut dyn FnMut(&Path) -> Option<bool>) -> bool {
+    let by_volume: HashMap<String, Option<bool>> = b.roots.iter().map(|r| (volume_key(&r.dir), keeps(&r.dir))).collect();
+    let ids_kept = |d: &Path| by_volume.get(&volume_key(d)).copied().flatten();
     !b.roots.is_empty()
         && b.roots.iter().all(|r| match ids_kept(&r.dir) {
             Some(true) => r.id.is_some(),

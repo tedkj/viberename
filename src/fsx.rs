@@ -344,25 +344,36 @@ pub fn volume_serial(dir: &Path) -> Volume {
     Volume::Unopened
 }
 
-/// Whether the volume `dir` is on keeps file ids now (NTFS, ReFS; not FAT or exFAT), asked of the
-/// nearest folder on its way up that opens, as `volume_serial` goes. None when nothing on the way
-/// up opens or its volume cannot be asked: unknown.
-pub fn keeps_ids(dir: &Path) -> Option<bool> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetVolumeInformationByHandleW};
-    const FILE_SUPPORTS_OPEN_BY_FILE_ID: u32 = 0x0100_0000;
-    let mut p = Some(dir);
-    while let Some(d) = p {
-        if let Ok(f) = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(d)) {
-            let mut flags = 0u32;
-            // SAFETY: an open handle; only the flags are asked for.
-            let ok = unsafe { GetVolumeInformationByHandleW(f.as_raw_handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) } != 0;
-            return ok.then_some(flags & FILE_SUPPORTS_OPEN_BY_FILE_ID != 0);
-        }
-        p = d.parent();
+/// Whether the drive a plain `X:\...` path is on keeps file ids (NTFS, ReFS; not FAT or exFAT),
+/// decided from its letter alone: only a fixed or removable drive (GetDriveTypeW, which asks no
+/// server) is asked, with one GetVolumeInformationW of its own root `X:\`, which is never a link.
+/// No folder of the path is opened, so no link on its way is followed and no server is asked.
+/// None for any other path (a mapped or network drive letter, a `\\` path, a CD) and when the
+/// drive cannot be asked now (no disk in it). An answer is kept for the rest of the session.
+pub fn drive_keeps_ids(path: &Path) -> Option<bool> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    static ASKED: std::sync::Mutex<Vec<(u8, bool)>> = std::sync::Mutex::new(Vec::new());
+    if !matches!(drive_type(path)?, DRIVE_REMOVABLE | DRIVE_FIXED) {
+        return None;
     }
-    None
+    let letter = path.as_os_str().as_encoded_bytes()[0].to_ascii_uppercase();
+    if let Some(&(_, kept)) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(l, _)| *l == letter) {
+        return Some(kept);
+    }
+    let root: Vec<u16> = format!("{}:\\", letter as char).encode_utf16().chain(std::iter::once(0)).collect();
+    let mut name = [0u16; 64];
+    // SAFETY: a NUL-terminated root and a buffer of the length given; only the file system's name
+    // is asked for.
+    let ok = unsafe { GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), name.as_mut_ptr(), name.len() as u32) } != 0;
+    if !ok {
+        return None;
+    }
+    let fs = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]);
+    let kept = fs.eq_ignore_ascii_case("NTFS") || fs.eq_ignore_ascii_case("ReFS");
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((letter, kept));
+    Some(kept)
 }
 
 /// A path that names a server by its text (`\\server\share`, `\\?\UNC\...`, any `\\` form but a

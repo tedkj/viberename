@@ -83,8 +83,11 @@ enum Msg {
     Typed { seq: u64, path: PathBuf },
     Preview(Preview),
     Progress(usize, usize),
-    Finished { op: Op, result: Result<Report, String>, history: Vec<Summary> },
+    /// A batch asked about again comes with whether it proves itself (`apply::tied`).
+    Finished { op: Op, result: Result<Report, String>, history: Vec<Summary>, again_tied: bool },
     History(Vec<Summary>),
+    /// The batches cut short at start, each with whether it proves itself (`apply::tied`).
+    Recovery(Vec<(apply::Batch, bool)>),
 }
 
 #[derive(Clone, Debug)]
@@ -240,8 +243,9 @@ struct State {
     history: Vec<Summary>,
     history_loaded: bool,
     preset_index: i32,
-    /// Unfinished batches still to ask about (oldest first) and the one on screen.
-    recovery: Vec<apply::Batch>,
+    /// Unfinished batches still to ask about (oldest first) and the one on screen, each with
+    /// whether it proves itself (`apply::tied`, worked out on a worker; true where not asked).
+    recovery: Vec<(apply::Batch, bool)>,
     folder_seq: i32,
     steps_seq: i32,
     scroll_seq: i32,
@@ -647,11 +651,7 @@ impl App {
         if bad > 0 {
             self.toast(format!("{} in the journal could not be read: left as they are, and History and recovery go without them", plural(bad, "saved rename", "saved renames")), ToastKind::Error);
         }
-        if !open.is_empty() {
-            self.st.borrow_mut().recovery = open;
-            self.show_recovery();
-        }
-        self.refresh_history();
+        self.refresh_history(open);
         self.push_status();
         // A read-only copy writes nothing, so it promises no file either.
         let read_only = self.store.is_memory_only();
@@ -876,7 +876,7 @@ impl App {
                 self.st.borrow_mut().progress = Some((done, total));
                 self.push_status();
             }
-            Msg::Finished { op, result, history } => self.finished(op, result, history),
+            Msg::Finished { op, result, history, again_tied } => self.finished(op, result, history, again_tied),
             Msg::History(h) => {
                 {
                     let mut st = self.st.borrow_mut();
@@ -884,6 +884,10 @@ impl App {
                     st.history_loaded = true;
                 }
                 self.push_history();
+            }
+            Msg::Recovery(open) => {
+                self.st.borrow_mut().recovery = open;
+                self.show_recovery();
             }
         }
     }
@@ -1772,11 +1776,15 @@ impl App {
             };
             let result = work(&mut progress);
             let history = apply::summaries(&j, tie);
-            send(Msg::Finished { op, result, history });
+            let again_tied = match &result {
+                Ok(Report { ask_again: Some(b), .. }) => !tie || apply::tied(b),
+                _ => true,
+            };
+            send(Msg::Finished { op, result, history, again_tied });
         });
     }
 
-    fn finished(self: &Rc<Self>, op: Op, result: Result<Report, String>, history: Vec<Summary>) {
+    fn finished(self: &Rc<Self>, op: Op, result: Result<Report, String>, history: Vec<Summary>, again_tied: bool) {
         {
             let mut st = self.st.borrow_mut();
             st.busy = None;
@@ -1808,7 +1816,7 @@ impl App {
             // and the question comes back with the new number (below).
             Ok(Report { ask_again: Some(b), .. }) => {
                 let n = b.waiting.as_ref().map_or(0, |w| w.n);
-                self.st.borrow_mut().recovery.insert(0, *b);
+                self.st.borrow_mut().recovery.insert(0, (*b, again_tied));
                 self.toast(format!("Nothing was changed: more is out of reach now than when VibeRename asked ({}), so it asks again", plural(n, "item", "items")), ToastKind::Info);
             }
             Ok(r) => {
@@ -1885,12 +1893,21 @@ impl App {
 
     // ---------- undo and history ----------
 
-    fn refresh_history(self: &Rc<Self>) {
+    /// The history, and the question about the batches cut short (`open`, from the journal read at
+    /// start), with whether each proves itself, which asks their drives: on a worker, so the
+    /// window's thread never waits on a drive.
+    fn refresh_history(self: &Rc<Self>, open: Vec<apply::Batch>) {
         let send = self.send();
         let j = self.journal.clone();
         let tie = self.mode.portable();
         self.st.borrow_mut().history_loaded = false;
-        std::thread::spawn(move || send(Msg::History(apply::summaries(&j, tie))));
+        std::thread::spawn(move || {
+            if !open.is_empty() {
+                let open = open.into_iter().map(|b| (!tie || apply::tied(&b), b)).map(|(tied, b)| (b, tied)).collect();
+                send(Msg::Recovery(open));
+            }
+            send(Msg::History(apply::summaries(&j, tie)));
+        });
     }
 
     /// The batch Ctrl+Z undoes: the newest one with something left to undo, when it can be undone.
@@ -1984,9 +2001,9 @@ impl App {
         let next = self.st.borrow().recovery.first().cloned();
         let Some(ui) = self.ui() else { return };
         match next {
-            Some(b) => {
+            Some((b, tied)) => {
                 let undoing = b.state == apply::State::Undoing;
-                let body = if self.mode.portable() && !apply::tied(&b) { format!("{} {}", untied_words(&apply::places(&b)), recovery_body(&b)) } else { recovery_body(&b) };
+                let body = if self.mode.portable() && !tied { format!("{} {}", untied_words(&apply::places(&b)), recovery_body(&b)) } else { recovery_body(&b) };
                 ui.set_recovery_body(shown(&body).into());
                 ui.set_recovery_finish(if undoing { "Finish undo".into() } else { "Finish".into() });
                 ui.set_recovery_give_up(b.waiting.is_some());
@@ -2011,7 +2028,7 @@ impl App {
             if st.recovery.is_empty() {
                 return;
             }
-            st.recovery.remove(0)
+            st.recovery.remove(0).0
         };
         if let Some(ui) = self.ui() {
             ui.set_recovery_open(false);
