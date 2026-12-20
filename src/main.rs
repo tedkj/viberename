@@ -98,6 +98,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let deps = Deps {
         prefs: prefs.clone(),
         journal: paths.local_data.join("journal"),
+        own: vec![paths.config.clone(), paths.local_data.clone()],
         wake: Arc::new(|| {
             let _ = slint::invoke_from_event_loop(|| {
                 APP.with(|a| {

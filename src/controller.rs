@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 pub struct Deps {
     pub prefs: prefs::Store<Prefs>,
     pub journal: PathBuf,
+    /// VibeRename's own folders (its settings and local data folders): nothing in them is renamed
+    /// from the window, as the command line renames nothing there (`preview::keep_own`).
+    pub own: Vec<PathBuf>,
     /// Called from any thread when a message is waiting (the app posts a `pump` to the loop).
     pub wake: Arc<dyn Fn() + Send + Sync>,
     pub pick_folder: Box<dyn Fn(Option<PathBuf>) -> Option<PathBuf>>,
@@ -258,6 +261,8 @@ pub struct App {
     check_timer: Timer,
     exe_drive: Option<char>,
     mode: Mode,
+    /// VibeRename's own folders (`Deps::own`).
+    own: Vec<PathBuf>,
 }
 
 /// What Windows records of any program it runs: said where portable mode is (the chip's tip).
@@ -560,6 +565,7 @@ impl App {
             check_timer: Timer::default(),
             exe_drive: deps.exe_drive,
             mode: deps.mode,
+            own: deps.own,
         });
         ui.set_check_rows(ModelRc::from(app.check_rows.clone()));
         app.show_rows(&Rows::idle());
@@ -1057,7 +1063,7 @@ impl App {
         self.push_status();
     }
 
-    fn previewed(self: &Rc<Self>, p: Preview) {
+    fn previewed(self: &Rc<Self>, mut p: Preview) {
         {
             let mut st = self.st.borrow_mut();
             if p.seq != st.seq {
@@ -1065,6 +1071,9 @@ impl App {
             }
             st.shown_seq = p.seq;
         }
+        // VibeRename's own settings, journal and portable file are never renamed from here, as the
+        // command line never renames them.
+        crate::preview::keep_own(&mut p, &self.own, self.mode.dir());
         {
             let mut v = self.view.borrow_mut();
             // Selection and cursor keep only rows still listed.

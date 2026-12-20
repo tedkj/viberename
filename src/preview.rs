@@ -287,6 +287,55 @@ pub fn compute(job: &Job, order: &[u32], cancelled: &dyn Fn() -> bool) -> Option
     Some(Preview { seq: job.seq, listing: job.listing.clone(), rows, counts })
 }
 
+/// VibeRename's own files kept out of the window's rename, as the command line keeps them out
+/// (`untouchable` in src/cli.rs): an item inside one of its own folders (`own`: the settings and
+/// local data folders in use), a folder that is one of them or holds one (renaming it would move
+/// them), and a portable copy's `portable` file beside the exe (`exe_dir`), which keeps it
+/// portable. Each such row that would be renamed becomes invalid with a note, so Rename stays
+/// off. By the paths' text, case-blind.
+pub fn keep_own(p: &mut Preview, own: &[std::path::PathBuf], exe_dir: Option<&std::path::Path>) {
+    use crate::plan::key;
+    let under = |dir: &str, root: &str| !root.is_empty() && (dir == root || dir.strip_prefix(root).is_some_and(|rest| rest.starts_with('\\')));
+    let own: Vec<String> = own.iter().map(|o| key(o)).filter(|o| !o.is_empty()).collect();
+    let exe_dir = exe_dir.map(key);
+    let l = p.listing.clone();
+    let mut inside: HashMap<u32, bool> = HashMap::new();
+    for r in &mut p.rows {
+        if !matches!(r.status, Status::Ok | Status::Fallback | Status::Online | Status::Conflict) {
+            continue;
+        }
+        let e = &l.entries[r.entry as usize];
+        let folder = key(&l.folders[e.folder as usize].path);
+        let in_own = *inside.entry(e.folder).or_insert_with(|| own.iter().any(|o| under(&folder, o)));
+        let item = key(&l.path(r.entry));
+        let hint = if in_own {
+            "Inside VibeRename's own folders, which it does not rename"
+        } else if e.is_dir && own.iter().any(|o| under(o, &item)) {
+            "Holds VibeRename's own folders, which renaming would move"
+        } else if !e.is_dir && exe_dir.as_deref() == Some(folder.as_str()) && crate::portable::is_marker(e.name.as_ref()) {
+            "The file that keeps this copy of VibeRename portable"
+        } else {
+            continue;
+        };
+        let c = &mut p.counts;
+        match r.status {
+            Status::Ok => c.renamed -= 1,
+            Status::Fallback => {
+                c.renamed -= 1;
+                c.fallback -= 1;
+            }
+            Status::Online => {
+                c.renamed -= 1;
+                c.online -= 1;
+            }
+            _ => c.conflicts -= 1,
+        }
+        c.invalid += 1;
+        r.status = Status::Invalid;
+        r.hint = hint.into();
+    }
+}
+
 /// The preview thread. `submit` hands it the newest job; `deliver` gets each finished preview.
 pub struct Worker {
     shared: Arc<Shared>,
