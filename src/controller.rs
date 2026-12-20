@@ -434,6 +434,18 @@ fn undo_pick(history: &[Summary]) -> Option<&Summary> {
     history.iter().find(|s| !s.undone && s.left)
 }
 
+/// A portable copy's journal can be written by anyone who had the copy (a stick): a batch there
+/// that VibeRename cannot tie to this PC (`apply::tied`) is shown with where its items really are,
+/// and is acted on only when it is picked by hand (History's Undo, the question's buttons), never
+/// by the toolbar's Undo or Ctrl+Z.
+fn untied_words(places: &[PathBuf]) -> String {
+    let mut at: Vec<String> = places.iter().take(3).map(|p| shown(&p.display().to_string())).collect();
+    if places.len() > 3 {
+        at.push(format!("and {} more", scan::group(places.len() - 3)));
+    }
+    format!("VibeRename cannot tell whether this rename was made on this PC. It was found in VibeRename-data beside the exe, and its items are in {}.", at.join(", "))
+}
+
 /// "380 files", "2 folders and 5 files".
 fn nouns(files: usize, folders: usize) -> String {
     match (files, folders) {
@@ -1806,7 +1818,12 @@ impl App {
     /// The batch Ctrl+Z undoes: the newest one with something left to undo, when it can be undone.
     fn last_undoable(&self) -> Option<Summary> {
         let st = self.st.borrow();
-        undo_pick(&st.history).filter(|s| s.blocked.is_none()).cloned()
+        undo_pick(&st.history).filter(|s| s.blocked.is_none() && !self.untied(s)).cloned()
+    }
+
+    /// A portable copy's batch that VibeRename cannot tie to this PC (`untied_words`).
+    fn untied(&self, s: &Summary) -> bool {
+        self.mode.portable() && !s.tied
     }
 
     fn undo_last(self: &Rc<Self>) {
@@ -1851,11 +1868,12 @@ impl App {
                 .iter()
                 .map(|s| HistoryRow {
                     time: when(s.time).into(),
-                    folder: shown(&s.folder).into(),
+                    // One not tied to this PC by where its items really are, not by its label.
+                    folder: if self.untied(s) { shown(&s.places.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")) } else { shown(&s.folder) }.into(),
                     count: history_count(s).into(),
                     state: history_state(s).into(),
                     can_undo: s.blocked.is_none(),
-                    why: history_why(s).into(),
+                    why: if self.untied(s) { format!("{} {}", untied_words(&s.places), history_why(s)) } else { history_why(s) }.into(),
                 })
                 .collect();
             (rows, undo_pick(&st.history).cloned())
@@ -1863,6 +1881,10 @@ impl App {
         let Some(ui) = self.ui() else { return };
         ui.set_history_rows(ModelRc::new(VecModel::from(rows)));
         match undo {
+            Some(s) if s.blocked.is_none() && self.untied(&s) => {
+                ui.set_can_undo(false);
+                ui.set_undo_tip("Undo: VibeRename cannot tell whether the last rename was made on this PC. History shows where its items are, and can undo it from there".into());
+            }
             Some(s) if s.blocked.is_none() => {
                 ui.set_can_undo(true);
                 ui.set_undo_tip(format!("Undo the last rename (Ctrl+Z): {} in {}", nouns(s.files, s.folders), shown(&s.folder)).into());
@@ -1886,7 +1908,8 @@ impl App {
         match next {
             Some(b) => {
                 let undoing = b.state == apply::State::Undoing;
-                ui.set_recovery_body(shown(&recovery_body(&b)).into());
+                let body = if self.mode.portable() && !apply::tied(&b) { format!("{} {}", untied_words(&apply::places(&b)), recovery_body(&b)) } else { recovery_body(&b) };
+                ui.set_recovery_body(shown(&body).into());
                 ui.set_recovery_finish(if undoing { "Finish undo".into() } else { "Finish".into() });
                 ui.set_recovery_give_up(b.waiting.is_some());
                 ui.set_recovery_open(true);

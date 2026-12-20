@@ -1824,6 +1824,33 @@ pub struct Summary {
     pub left: bool,
     /// Why it cannot be undone now (None: it can).
     pub blocked: Option<String>,
+    /// It carries what VibeRename records of every rename it makes (`tied`).
+    pub tied: bool,
+    /// The folders its items are in by its roots (`places`), whatever its place's label says.
+    pub places: Vec<PathBuf>,
+}
+
+/// Whether batch `b` carries what VibeRename itself records of every rename it makes: at least
+/// one root, each with its folder's identity (volume serial and file id) or its volume's serial,
+/// and each item with its file id or, where the drive keeps none, its size and time (`stamp`). A
+/// batch without them cannot be tied to the folders it names on this PC. Anyone who held a stick
+/// can write a portable copy's journal, so the window shows such a batch there with where its
+/// items are, and acts on it only when it is picked by hand (src/controller.rs).
+pub fn tied(b: &Batch) -> bool {
+    !b.roots.is_empty() && b.roots.iter().all(|r| r.id.is_some() || r.serial.is_some()) && b.items.iter().all(|it| it.id.is_some() || it.stamp.is_some())
+}
+
+/// The folders batch `b` renamed in, as its roots say (its items' folders in a journal from
+/// before roots were kept), each once.
+pub fn places(b: &Batch) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    let dirs: Vec<&PathBuf> = if b.roots.is_empty() { b.items.iter().map(|it| &it.dir).collect() } else { b.roots.iter().map(|r| &r.dir).collect() };
+    for d in dirs {
+        if !v.iter().any(|p| plan::key(p) == plan::key(d)) {
+            v.push(d.clone());
+        }
+    }
+    v
 }
 
 /// How many given-up names History shows per batch (the rest is counted).
@@ -1883,6 +1910,8 @@ pub fn summaries(j: &Journal) -> Vec<Summary> {
                 given_up_at,
                 left: b.state != State::Undone && (0..b.items.len()).any(|k| b.to_undo(k)),
                 blocked: blocked(&all, i, &|id| j.live(id), &canon_of),
+                tied: tied(b),
+                places: places(b),
             }
         })
         .collect()
