@@ -308,7 +308,10 @@ pub struct OwnPlaces {
 /// name, as the scan never goes through a link.
 pub fn own_places(l: &Listing, own: &[std::path::PathBuf], exe_dir: Option<&std::path::Path>) -> OwnPlaces {
     use crate::plan::key;
-    let ids: Vec<(u64, u128)> = own.iter().filter_map(|o| fsx::identity(o)).collect();
+    // An own folder is opened as itself: one that is a link is skipped (its text still counts in
+    // `keep_own`), so nothing is read through a link put there, which may lead to a server.
+    let own: Vec<(std::path::PathBuf, Option<(u64, u128)>)> = own.iter().filter_map(|o| fsx::final_path_not_a_link(o)).collect();
+    let ids: Vec<(u64, u128)> = own.iter().filter_map(|(_, id)| *id).collect();
     let index: HashMap<String, usize> = l.folders.iter().enumerate().map(|(i, f)| (key(&f.path), i)).collect();
     let mut folders: Vec<Option<std::path::PathBuf>> = Vec::with_capacity(l.folders.len());
     let mut inside: Vec<bool> = Vec::with_capacity(l.folders.len());
@@ -331,7 +334,7 @@ pub fn own_places(l: &Listing, own: &[std::path::PathBuf], exe_dir: Option<&std:
     }
     // The exe's folder only matters where a file named like the portable marker is listed.
     let marker = l.entries.iter().any(|e| !e.is_dir && crate::portable::is_marker(e.name.as_ref()));
-    OwnPlaces { folders, inside, own: own.iter().filter_map(|o| fsx::final_path(o)).collect(), exe_dir: exe_dir.filter(|_| marker).and_then(fsx::final_path) }
+    OwnPlaces { folders, inside, own: own.into_iter().map(|(o, _)| o).collect(), exe_dir: exe_dir.filter(|_| marker).and_then(fsx::final_path) }
 }
 
 /// VibeRename's own files kept out of the window's rename, as the command line keeps them out

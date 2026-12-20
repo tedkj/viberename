@@ -302,11 +302,34 @@ pub fn verbatim(p: &Path) -> PathBuf {
 /// `\\?\` form all resolved to one spelling (`\\?\C:\...` or `\\?\UNC\...`). None when it cannot be
 /// opened. What "is this inside that folder" is decided by, never the text typed.
 pub fn final_path(p: &Path) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetFinalPathNameByHandleW};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
     let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(p)).ok()?;
+    handle_final_path(&f)
+}
+
+/// The folder `p` names opened as the entry itself, never through a link there: its final path
+/// (`final_path`) and identity (`identity`). None when it cannot be opened or is a link (a
+/// junction, a symbolic link), which is never followed, so nothing on its other side is asked.
+pub fn final_path_not_a_link(p: &Path) -> Option<(PathBuf, Option<(u64, u128)>)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(verbatim(p))
+        .ok()?;
+    if f.metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    Some((handle_final_path(&f)?, handle_identity(&f)))
+}
+
+/// `final_path` of a folder or file already open.
+fn handle_final_path(f: &std::fs::File) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let mut buf = vec![0u16; 512];
     for _ in 0..3 {
         // SAFETY: an open handle and a buffer of the length given; flags 0: the normalised DOS name.

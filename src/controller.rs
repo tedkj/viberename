@@ -279,7 +279,9 @@ pub struct App {
     check_timer: Timer,
     exe_drive: Option<char>,
     mode: Mode,
-    /// VibeRename's own folders (`Deps::own`).
+    /// VibeRename's own folders (`Deps::own`); none in a read-only portable copy, whose folders
+    /// may be links to another place (`portable`) that nothing may be read through, and where
+    /// nothing can be renamed anyway.
     own: Vec<PathBuf>,
 }
 
@@ -583,8 +585,8 @@ impl App {
             check_rows: Rc::new(VecModel::default()),
             check_timer: Timer::default(),
             exe_drive: deps.exe_drive,
+            own: if matches!(deps.mode, Mode::ReadOnly { .. }) { Vec::new() } else { deps.own },
             mode: deps.mode,
-            own: deps.own,
         });
         ui.set_check_rows(ModelRc::from(app.check_rows.clone()));
         app.show_rows(&Rows::idle());
