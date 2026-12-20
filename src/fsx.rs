@@ -371,17 +371,21 @@ pub fn volume_serial(dir: &Path) -> Volume {
 /// decided from its letter alone: only a fixed or removable drive (GetDriveTypeW, which asks no
 /// server) is asked, with one GetVolumeInformationW of its own root `X:\`, which is never a link.
 /// No folder of the path is opened, so no link on its way is followed and no server is asked.
-/// None for any other path (a mapped or network drive letter, a `\\` path, a CD) and when the
-/// drive cannot be asked now (no disk in it). An answer is kept for the rest of the session.
+/// A folder typed as `\\?\X:\...` or `\\.\X:\...` is judged by its letter like `X:\...`: that
+/// form names no server. None for any other path (a mapped or network drive letter, a `\\` path
+/// that names a server or a device, a CD) and when the drive cannot be asked now (no disk in it).
+/// An answer is kept for the rest of the session.
 pub fn drive_keeps_ids(path: &Path) -> Option<bool> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     static ASKED: std::sync::Mutex<Vec<(u8, bool)>> = std::sync::Mutex::new(Vec::new());
-    if !matches!(drive_type(path)?, DRIVE_REMOVABLE | DRIVE_FIXED) {
+    let s = path.as_os_str().to_string_lossy();
+    let plain = Path::new(s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")).unwrap_or(&s));
+    if !matches!(drive_type(plain)?, DRIVE_REMOVABLE | DRIVE_FIXED) {
         return None;
     }
-    let letter = path.as_os_str().as_encoded_bytes()[0].to_ascii_uppercase();
+    let letter = plain.as_os_str().as_encoded_bytes()[0].to_ascii_uppercase();
     if let Some(&(_, kept)) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(l, _)| *l == letter) {
         return Some(kept);
     }
