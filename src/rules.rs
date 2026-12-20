@@ -429,7 +429,10 @@ fn date(facts: &dyn Facts, source: DateSource, notes: &mut Notes) -> Option<Stam
         DateSource::Modified => facts.modified(),
         DateSource::Created => facts.created(),
         DateSource::Taken => facts.taken().or_else(|| {
-            if facts.online_only() {
+            // A folder never has a date taken: its modified date stands in without a note, so it
+            // is not flagged or counted as a file without one.
+            if facts.is_dir() {
+            } else if facts.online_only() {
                 notes.taken_online = true;
             } else {
                 notes.taken_fallback = true;
