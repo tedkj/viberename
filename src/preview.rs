@@ -287,18 +287,71 @@ pub fn compute(job: &Job, order: &[u32], cancelled: &dyn Fn() -> bool) -> Option
     Some(Preview { seq: job.seq, listing: job.listing.clone(), rows, counts })
 }
 
+/// Where a listing's folders, VibeRename's own folders and the exe's folder really are, asked of
+/// the file system once per listing on the scan's worker (`own_places`), so `keep_own` knows them
+/// however they were spelled (`\\?\`, a junction, a `subst` drive, a short name), as the command
+/// line does (`cli_guard::inside`). Empty: nothing known, the text alone decides.
+#[derive(Clone, Debug, Default)]
+pub struct OwnPlaces {
+    /// Each listing folder's final path (`fsx::final_path`), None where Windows gave none.
+    folders: Vec<Option<std::path::PathBuf>>,
+    /// Each listing folder that is one of the own folders or inside one by identity: it or a
+    /// folder on its way up is the same folder as one of them.
+    inside: Vec<bool>,
+    /// The own folders' and the exe folder's final paths.
+    own: Vec<std::path::PathBuf>,
+    exe_dir: Option<std::path::PathBuf>,
+}
+
+/// `OwnPlaces` of listing `l`. Each folder at the top of the listing (one whose folder above is not
+/// listed) is opened; a folder the scan went into below another is that one's final path and its
+/// name, as the scan never goes through a link.
+pub fn own_places(l: &Listing, own: &[std::path::PathBuf], exe_dir: Option<&std::path::Path>) -> OwnPlaces {
+    use crate::plan::key;
+    let ids: Vec<(u64, u128)> = own.iter().filter_map(|o| fsx::identity(o)).collect();
+    let index: HashMap<String, usize> = l.folders.iter().enumerate().map(|(i, f)| (key(&f.path), i)).collect();
+    let mut folders: Vec<Option<std::path::PathBuf>> = Vec::with_capacity(l.folders.len());
+    let mut inside: Vec<bool> = Vec::with_capacity(l.folders.len());
+    for (i, f) in l.folders.iter().enumerate() {
+        let above = f.path.parent().and_then(|p| index.get(&key(p))).copied().filter(|&j| j < i);
+        if let (Some(j), Some(name)) = (above, f.path.file_name()) {
+            folders.push(folders[j].as_ref().map(|a| a.join(name)));
+            inside.push(inside[j]);
+            continue;
+        }
+        let at = fsx::final_path(&f.path);
+        let mut up = Some(at.as_deref().unwrap_or(f.path.as_path()));
+        let mut found = false;
+        while let Some(d) = up.filter(|_| !ids.is_empty() && !found) {
+            found = fsx::identity(d).is_some_and(|id| ids.contains(&id));
+            up = d.parent();
+        }
+        folders.push(at);
+        inside.push(found);
+    }
+    // The exe's folder only matters where a file named like the portable marker is listed.
+    let marker = l.entries.iter().any(|e| !e.is_dir && crate::portable::is_marker(e.name.as_ref()));
+    OwnPlaces { folders, inside, own: own.iter().filter_map(|o| fsx::final_path(o)).collect(), exe_dir: exe_dir.filter(|_| marker).and_then(fsx::final_path) }
+}
+
 /// VibeRename's own files kept out of the window's rename, as the command line keeps them out
 /// (`untouchable` in src/cli.rs): an item inside one of its own folders (`own`: the settings and
 /// local data folders in use), a folder that is one of them or holds one (renaming it would move
 /// them), and a portable copy's `portable` file beside the exe (`exe_dir`), which keeps it
 /// portable. Each such row that would be renamed becomes invalid with a note, so Rename stays
-/// off. By the paths' text, case-blind.
-pub fn keep_own(p: &mut Preview, own: &[std::path::PathBuf], exe_dir: Option<&std::path::Path>) {
+/// off. By where the file system says each folder is (`at`, made for this listing by
+/// `own_places`), and by the paths' text, case-blind, as the second net.
+pub fn keep_own(p: &mut Preview, own: &[std::path::PathBuf], exe_dir: Option<&std::path::Path>, at: &OwnPlaces) {
     use crate::plan::key;
     let under = |dir: &str, root: &str| !root.is_empty() && (dir == root || dir.strip_prefix(root).is_some_and(|rest| rest.starts_with('\\')));
     let own: Vec<String> = own.iter().map(|o| key(o)).filter(|o| !o.is_empty()).collect();
     let exe_dir = exe_dir.map(key);
     let l = p.listing.clone();
+    // What the file system says, only when it was asked about this very listing.
+    let at = if at.folders.len() == l.folders.len() { at } else { &OwnPlaces::default() };
+    let own_at: Vec<String> = at.own.iter().map(|o| key(o)).collect();
+    let exe_at = at.exe_dir.as_deref().map(key);
+    let final_of = |f: u32| at.folders.get(f as usize).and_then(|p| p.as_ref());
     let mut inside: HashMap<u32, bool> = HashMap::new();
     for r in &mut p.rows {
         if !matches!(r.status, Status::Ok | Status::Fallback | Status::Online | Status::Conflict) {
@@ -306,13 +359,19 @@ pub fn keep_own(p: &mut Preview, own: &[std::path::PathBuf], exe_dir: Option<&st
         }
         let e = &l.entries[r.entry as usize];
         let folder = key(&l.folders[e.folder as usize].path);
-        let in_own = *inside.entry(e.folder).or_insert_with(|| own.iter().any(|o| under(&folder, o)));
+        let folder_at = final_of(e.folder).map(|f| key(f));
+        let in_own = *inside.entry(e.folder).or_insert_with(|| {
+            own.iter().any(|o| under(&folder, o)) || at.inside.get(e.folder as usize) == Some(&true) || folder_at.as_deref().is_some_and(|f| own_at.iter().any(|o| under(f, o)))
+        });
         let item = key(&l.path(r.entry));
+        let item_at = final_of(e.folder).map(|f| key(&f.join(&e.name)));
+        let holds = |own: &[String], item: &str| own.iter().any(|o| under(o, item));
+        let marker = !e.is_dir && crate::portable::is_marker(e.name.as_ref()) && (exe_dir.as_deref() == Some(folder.as_str()) || (exe_at.is_some() && exe_at == folder_at));
         let hint = if in_own {
             "Inside VibeRename's own folders, which it does not rename"
-        } else if e.is_dir && own.iter().any(|o| under(o, &item)) {
+        } else if e.is_dir && (holds(&own, &item) || item_at.as_deref().is_some_and(|i| holds(&own_at, i))) {
             "Holds VibeRename's own folders, which renaming would move"
-        } else if !e.is_dir && exe_dir.as_deref() == Some(folder.as_str()) && crate::portable::is_marker(e.name.as_ref()) {
+        } else if marker {
             "The file that keeps this copy of VibeRename portable"
         } else {
             continue;

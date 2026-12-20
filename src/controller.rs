@@ -75,7 +75,7 @@ fn fetch_within(fetch: Fetcher<str, Fetched>, path: String, deadline: Duration) 
 }
 
 enum Msg {
-    Scanned { seq: u64, result: Result<Listing, String> },
+    Scanned { seq: u64, result: Result<(Listing, crate::preview::OwnPlaces), String> },
     /// Dropped or command-line paths, sorted into folders and files on a worker (`seq`: the load).
     Sorted { seq: u64, paths: Vec<PathBuf>, dirs: usize },
     /// A typed folder ending in a blank, as typed when that folder is there, else trimmed
@@ -211,6 +211,8 @@ struct State {
     saved_prefs: Prefs,
     source: Option<Source>,
     listing: Arc<Listing>,
+    /// Where the listing's folders and VibeRename's own really are (`preview::own_places`).
+    own_places: crate::preview::OwnPlaces,
     load_seq: u64,
     /// The start's reopening of the last folder: one that is gone since stays quiet (its path in
     /// the field, no error), as before it was read on a worker.
@@ -530,6 +532,7 @@ impl App {
                 prefs,
                 source: None,
                 listing: Arc::new(Listing::default()),
+                own_places: Default::default(),
                 load_seq: 0,
                 quiet_seq: 0,
                 loading: false,
@@ -908,8 +911,13 @@ impl App {
         self.push_status();
         let send = self.send();
         let latest = self.scan_seq.clone();
+        let (own, exe_dir) = (self.own.clone(), self.mode.dir().map(Path::to_path_buf));
         std::thread::spawn(move || {
-            let result = scan::scan(&source, show_hidden, &|| latest.load(Ordering::Relaxed) != seq);
+            // Where its folders and VibeRename's own really are, asked here, off the window's thread.
+            let result = scan::scan(&source, show_hidden, &|| latest.load(Ordering::Relaxed) != seq).map(|l| {
+                let at = crate::preview::own_places(&l, &own, exe_dir.as_deref());
+                (l, at)
+            });
             send(Msg::Scanned { seq, result });
         });
     }
@@ -921,7 +929,7 @@ impl App {
         }
     }
 
-    fn scanned(self: &Rc<Self>, seq: u64, result: Result<Listing, String>) {
+    fn scanned(self: &Rc<Self>, seq: u64, result: Result<(Listing, crate::preview::OwnPlaces), String>) {
         let mut remember = false;
         {
             let mut st = self.st.borrow_mut();
@@ -930,8 +938,9 @@ impl App {
             }
             st.loading = false;
             match result {
-                Ok(l) => {
+                Ok((l, at)) => {
                     st.listing = Arc::new(l);
+                    st.own_places = at;
                     st.load_error.clear();
                     // "The last folder" is one that was read (not a typo), as an absolute path.
                     if let Some(Source::Folder { path, .. }) = &st.source {
@@ -941,6 +950,7 @@ impl App {
                 }
                 Err(e) => {
                     st.listing = Arc::new(Listing::default());
+                    st.own_places = Default::default();
                     st.source = None;
                     // The last folder, gone since (or its card out): its path stays in the
                     // field, nothing more.
@@ -1105,7 +1115,12 @@ impl App {
         }
         // VibeRename's own settings, journal and portable file are never renamed from here, as the
         // command line never renames them.
-        crate::preview::keep_own(&mut p, &self.own, self.mode.dir());
+        {
+            let st = self.st.borrow();
+            let none = crate::preview::OwnPlaces::default();
+            let at = if Arc::ptr_eq(&p.listing, &st.listing) { &st.own_places } else { &none };
+            crate::preview::keep_own(&mut p, &self.own, self.mode.dir(), at);
+        }
         {
             let mut v = self.view.borrow_mut();
             // Selection and cursor keep only rows still listed.
