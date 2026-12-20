@@ -2246,7 +2246,8 @@ fn exclusions(given: &[&OsStr], env: &Env, l: &Listing, order: &[u32]) -> Result
     let ids = Identities::of(l, order);
     for raw in given {
         let path = plan_path(env, "--exclude", raw)?;
-        let rows: Vec<u32> = match fsx::identity(path.as_path()).and_then(|id| ids.by_id.get(&id)) {
+        // The entry itself, as the rows are keyed: a link given is that link's row, not its target's.
+        let rows: Vec<u32> = match fsx::own_identity(path.as_path()).and_then(|id| ids.by_id.get(&id)) {
             Some(v) => v.clone(),
             None => ids.by_key.get(&plan::key(&engine(&path))).copied().into_iter().collect(),
         };

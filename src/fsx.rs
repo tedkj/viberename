@@ -242,6 +242,19 @@ pub fn identity(dir: &Path) -> Option<(u64, u128)> {
     handle_identity(&f)
 }
 
+/// `identity` of the entry at `p` itself: a link there (a junction, a symbolic link) is opened as
+/// the link, never followed, so it is told from its target, as a folder's listing tells them.
+pub fn own_identity(p: &Path) -> Option<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(verbatim(p))
+        .ok()?;
+    handle_identity(&f)
+}
+
 /// `identity` of a folder or file already open (a handle the caller holds, such as a folder the
 /// command line's walk holds: nothing is opened by name).
 pub fn handle_identity(open: &dyn std::os::windows::io::AsRawHandle) -> Option<(u64, u128)> {
