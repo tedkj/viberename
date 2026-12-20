@@ -112,7 +112,18 @@ impl StepState {
         self.compiled = self.step.compile();
     }
     fn usable(&self) -> Option<&Compiled> {
-        if self.bad.is_empty() { self.compiled.as_ref().ok() } else { None }
+        if self.live_bad().next().is_none() { self.compiled.as_ref().ok() } else { None }
+    }
+    /// The bad slots of fields the step's mode uses. One the card hides in this mode (POS when
+    /// Insert is at Start, COUNT when Remove takes digits) plays no part, so it switches nothing
+    /// off; its typed text is kept for when the mode that shows it comes back.
+    fn live_bad(&self) -> impl Iterator<Item = &(i32, String, String)> {
+        self.bad.iter().filter(|b| match (&self.step.rule, b.0) {
+            (Rule::Insert { at, .. }, 2) => matches!(at, At::Position),
+            (Rule::Remove { mode, .. }, 1) => matches!(mode, RemoveMode::First | RemoveMode::Last | RemoveMode::Range),
+            (Rule::Remove { mode, .. }, 2) => matches!(mode, RemoveMode::Range),
+            _ => true,
+        })
     }
 }
 
@@ -1315,7 +1326,7 @@ impl App {
                 _ => r.t4 = t,
             }
         }
-        if let Some((slot, _, why)) = s.bad.first() {
+        if let Some((slot, _, why)) = s.live_bad().next() {
             r.error = why.as_str().into();
             r.bad = *slot;
         } else if let Err(e) = &s.compiled {
