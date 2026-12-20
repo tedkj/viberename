@@ -283,8 +283,8 @@ fn attributes_of(h: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
 }
 
 /// `attributes_of` once the tag query failed with `code`: from FileBasicInfo for the answers of a
-/// file system without the query (1, 50, 87); None for any other.
-fn attributes_untagged(h: windows_sys::Win32::Foundation::HANDLE, code: Option<i32>) -> Option<u32> {
+/// file system without the query (1, 50, 87); None for any other. `fsx::is_link` judges by it too.
+pub(crate) fn attributes_untagged(h: windows_sys::Win32::Foundation::HANDLE, code: Option<i32>) -> Option<u32> {
     use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx};
     if !matches!(code, Some(1 | 50 | 87)) {
         return None;

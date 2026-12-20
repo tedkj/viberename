@@ -333,16 +333,40 @@ pub type LinkJudge = fn(&std::fs::File) -> std::io::Result<bool>;
 /// too, but it names nothing elsewhere: it is a plain file here, as the command line's guard
 /// judges it.
 pub fn is_link(f: &std::fs::File) -> std::io::Result<bool> {
+    is_link_by(f, tag_info)
+}
+
+/// How an open entry's attributes and reparse tag are asked (`FileAttributeTagInfo`): the answer,
+/// or Windows' error code. A test hands in a file system that does not know the question.
+pub type TagQuery = fn(&std::fs::File) -> Result<(u32, u32), u32>;
+
+/// Attributes and reparse tag of an open entry (`FileAttributeTagInfo`), or Windows' error code.
+fn tag_info(f: &std::fs::File) -> Result<(u32, u32), u32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx};
-    const NAME_SURROGATE: u32 = 0x2000_0000;
     let mut info = FILE_ATTRIBUTE_TAG_INFO { FileAttributes: 0, ReparseTag: 0 };
     // SAFETY: the handle stays open while `f` is borrowed; the struct is of the size given and
     // only filled by the call.
     if unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FileAttributeTagInfo, (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } == 0 {
-        return Err(std::io::Error::last_os_error());
+        // The call's own error, read right after it.
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32);
     }
-    Ok(info.FileAttributes & ATTR_REPARSE != 0 && info.ReparseTag & NAME_SURROGATE != 0)
+    Ok((info.FileAttributes, info.ReparseTag))
+}
+
+/// `is_link` with the tag question given. FAT32 and exFAT do not know that question (error 87;
+/// some servers answer 1 or 50). Such a file system keeps no reparse points, so the entry is
+/// judged from its basic attributes, as the command line's look and the settings lock judge it:
+/// a reparse bit there still counts as a link, and without one it is not a link. Any other error
+/// stays an error.
+pub fn is_link_by(f: &std::fs::File, tag: TagQuery) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    match tag(f) {
+        Ok((attrs, tag)) => Ok(attrs & ATTR_REPARSE != 0 && tag & NAME_SURROGATE != 0),
+        Err(code @ (1 | 50 | 87)) => crate::store_lock::attributes_untagged(f.as_raw_handle(), Some(code as i32)).map(|attrs| attrs & ATTR_REPARSE != 0).ok_or_else(std::io::Error::last_os_error),
+        Err(code) => Err(std::io::Error::from_raw_os_error(code as i32)),
+    }
 }
 
 /// The file at `path` opened with `access` (read-attributes access added, which shares with
