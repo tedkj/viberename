@@ -513,6 +513,10 @@ pub struct Journal {
     /// its walk (every folder resolved to the path the walk reaches, a junction onto a local drive
     /// judged by its target), and None from it means "cannot be told" (counted as overlapping).
     canon: Option<Canon>,
+    /// How a portable copy's window opens the journal's files by path (`as_itself`): each as itself,
+    /// a link at one of their names counting as not there, so nothing is read through a link anyone
+    /// holding the stick can plant. None (an installed copy) opens them by path as 0.2.5 did.
+    links: Option<crate::fsx::LinkJudge>,
 }
 
 /// Folders already put in canonical form during one judgement (`plan::key` of the folder as a
@@ -524,7 +528,8 @@ pub type Canon = fn(&Batch, &mut CanonCache) -> Option<Batch>;
 
 /// How a journal's files are reached.
 enum Store {
-    /// By their paths in `dir` (the window).
+    /// By their paths in `dir` (the window; a portable copy's reads them as themselves:
+    /// `Journal::as_itself`).
     Path,
     /// Through the journal folder held as itself (`cli_guard::own_folder`: walked from the drive
     /// down, no link taken from the app's data folder on, held so it cannot be swapped): every
@@ -576,14 +581,34 @@ fn absent() -> std::io::Error {
 
 impl Journal {
     pub fn new(dir: PathBuf) -> Journal {
-        Journal { dir, store: Store::Path, canon: None }
+        Journal { dir, store: Store::Path, canon: None, links: None }
+    }
+
+    /// This journal with its files opened as themselves when `on` (a portable copy's window): a
+    /// batch file that is a link counts as damaged, a log or claim file that is one as not there.
+    pub fn as_itself(mut self, on: bool) -> Journal {
+        self.links = on.then_some(crate::fsx::is_link as crate::fsx::LinkJudge);
+        self
+    }
+
+    /// Whether this journal's files are opened as themselves (`as_itself`).
+    pub fn reads_as_itself(&self) -> bool {
+        self.links.is_some()
+    }
+
+    /// One of the journal's files read whole by its path: as 0.2.5 did, or as itself (`as_itself`).
+    fn read_path(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match self.links {
+            None => std::fs::read(path),
+            Some(link) => crate::fsx::read_as_itself(path, link),
+        }
     }
 
     /// The journal in the folder held as itself (`cli_guard::own_folder` of the app's data folder
     /// and `journal`), or, with None, a journal folder that is not there (nothing in it; nothing
     /// can be written to it). `dir` is the folder's path, for messages only.
     pub fn held(dir: PathBuf, folder: Option<OwnFolder>) -> Journal {
-        Journal { dir, store: folder.map_or(Store::Absent, Store::Held), canon: None }
+        Journal { dir, store: folder.map_or(Store::Absent, Store::Held), canon: None, links: None }
     }
 
     /// This journal with batches judged in canonical form for overlaps (`canon`).
@@ -674,7 +699,7 @@ impl Journal {
     /// else is damaged, counted as such and never run.
     pub fn load(&self, id: &str) -> Option<Batch> {
         let bytes = match &self.store {
-            Store::Path => std::fs::read(self.json(id)).ok()?,
+            Store::Path => self.read_path(&self.json(id)).ok()?,
             // A regular file opened as itself by the folder's handle (a link there is not read),
             // at most JOURNAL_CAP bytes.
             Store::Held(o) => o.read_capped(&format!("{id}.json"), JOURNAL_CAP).ok()?,
@@ -748,7 +773,14 @@ impl Journal {
         if !matches!(self.store, Store::Path) {
             return false;
         }
-        match std::fs::OpenOptions::new().append(true).open(self.log_path(id)) {
+        // As itself (`as_itself`): the access std's append asks for, so the probe is refused by a
+        // run's log exactly as before.
+        const APPEND: u32 = windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE & !windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+        let open = match self.links {
+            None => std::fs::OpenOptions::new().append(true).open(self.log_path(id)),
+            Some(link) => crate::fsx::open_as_itself(&self.log_path(id), APPEND, link),
+        };
+        match open {
             Ok(_) => false,
             Err(e) => e.raw_os_error() == Some(32), // ERROR_SHARING_VIOLATION
         }
@@ -854,7 +886,12 @@ impl Journal {
             Store::Path => {}
             Store::Held(_) | Store::Absent => return self.claim_seen(id) != Some(false),
         }
-        match std::fs::OpenOptions::new().read(true).open(self.run_path(id)) {
+        let open = match self.links {
+            None => std::fs::OpenOptions::new().read(true).open(self.run_path(id)),
+            // A link at the claim's name counts as no claim: `claim` itself removes it.
+            Some(link) => crate::fsx::open_as_itself(&self.run_path(id), windows_sys::Win32::Foundation::GENERIC_READ, link),
+        };
+        match open {
             Ok(_) => false,
             Err(e) => e.raw_os_error() == Some(32),
         }
@@ -887,7 +924,7 @@ impl Journal {
     /// there but cannot be read.
     fn read_log(&self, id: &str) -> Option<String> {
         let read = match &self.store {
-            Store::Path => std::fs::read(self.log_path(id)).map_err(|e| e.kind() == std::io::ErrorKind::NotFound),
+            Store::Path => self.read_path(&self.log_path(id)).map_err(|e| e.kind() == std::io::ErrorKind::NotFound),
             // Opened as itself by the folder's handle (a link there is not read), capped.
             Store::Held(o) => o.read_capped(&format!("{id}.log"), JOURNAL_CAP).map_err(|e| matches!(e, ReadRefusal::Missing)),
             Store::Absent => Err(true),

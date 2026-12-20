@@ -61,6 +61,11 @@ pub struct Store<T> {
     /// A portable copy whose folder cannot be written: the file is read at start, never written;
     /// the changes go onto this window's prefs in memory only.
     memory_only: bool,
+    /// How a portable copy reads the file (`as_itself`): opened as itself, a link at its name read
+    /// as not there, so nothing is read through a link anyone holding the stick can plant. None
+    /// (an installed copy) reads it by path as 0.2.5 did: people do keep a settings file behind a
+    /// symbolic link.
+    links: Option<crate::fsx::LinkJudge>,
 }
 
 /// The window's words for a read-only file planted at the settings' lock name (the family's
@@ -82,6 +87,7 @@ impl<T> Clone for Store<T> {
             not_ours: self.not_ours.clone(),
             not_ours_told: self.not_ours_told.clone(),
             memory_only: self.memory_only,
+            links: self.links,
         }
     }
 }
@@ -156,6 +162,27 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
             not_ours: Default::default(),
             not_ours_told: Default::default(),
             memory_only: false,
+            links: None,
+        }
+    }
+
+    /// This store reading its file as itself (a portable copy's window): a link at its name is
+    /// never followed and reads as no file, so the settings start as defaults.
+    pub fn as_itself(mut self) -> Store<T> {
+        self.links = Some(crate::fsx::is_link);
+        self
+    }
+
+    /// Whether this store reads its file as itself (`as_itself`).
+    pub fn reads_as_itself(&self) -> bool {
+        self.links.is_some()
+    }
+
+    /// The file read whole: by its path as 0.2.5 did, or as itself (`as_itself`).
+    fn read_file(&self) -> std::io::Result<Vec<u8>> {
+        match self.links {
+            None => std::fs::read(&self.path),
+            Some(link) => crate::fsx::read_as_itself(&self.path, link),
         }
     }
 
@@ -192,7 +219,7 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
     /// The prefs at start: defaults when missing, garbled (noted, `broken`) or unreadable now
     /// (noted, `blind`). Reads only; a `blank` store reads nothing.
     pub fn load(&self) -> T {
-        let r = if self.path.as_os_str().is_empty() { Err(std::io::ErrorKind::NotFound.into()) } else { std::fs::read(&self.path) };
+        let r = if self.path.as_os_str().is_empty() { Err(std::io::ErrorKind::NotFound.into()) } else { self.read_file() };
         self.blind.store(matches!(&r, Err(e) if e.kind() != std::io::ErrorKind::NotFound), Ordering::Relaxed);
         let v = match r {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {
@@ -289,7 +316,9 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
         } else {
             None
         };
-        let base = match std::fs::read(&self.path) {
+        // A link at the name (`as_itself`) is no file: this window's prefs take its name, the
+        // link itself replaced, never what it leads to.
+        let base = match self.read_file() {
             Ok(b) => match serde_json::from_slice::<T>(&b) {
                 Ok(v) => {
                     // Mended since start: a later garbling is news again.

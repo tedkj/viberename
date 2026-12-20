@@ -325,6 +325,51 @@ pub fn final_path_not_a_link(p: &Path) -> Option<(PathBuf, Option<(u64, u128)>)>
     Some((handle_final_path(&f)?, handle_identity(&f)))
 }
 
+/// How an open entry is told to be a link (`open_as_itself`): `is_link`, or a test's stand-in.
+pub type LinkJudge = fn(&std::fs::File) -> std::io::Result<bool>;
+
+/// Whether an open entry is a link: a reparse point whose tag names another place (a symbolic
+/// link, a junction, a mount point). A cloud, compressed or deduplicated file is a reparse point
+/// too, but it names nothing elsewhere: it is a plain file here, as the command line's guard
+/// judges it.
+pub fn is_link(f: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx};
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO { FileAttributes: 0, ReparseTag: 0 };
+    // SAFETY: the handle stays open while `f` is borrowed; the struct is of the size given and
+    // only filled by the call.
+    if unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FileAttributeTagInfo, (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.FileAttributes & ATTR_REPARSE != 0 && info.ReparseTag & NAME_SURROGATE != 0)
+}
+
+/// The file at `path` opened with `access` (read-attributes access added, which shares with
+/// everything) as the entry itself (FILE_FLAG_OPEN_REPARSE_POINT), never through a link there:
+/// an entry `link` calls a link is closed at once and counts as not there (ERROR_FILE_NOT_FOUND),
+/// so nothing it leads to is opened, and no server it names is asked. Shared every way, as std's
+/// own opens are. A portable copy's window opens its own settings and journal files this way.
+pub fn open_as_itself(path: &Path, access: u32, link: LinkJudge) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    let f = std::fs::OpenOptions::new().access_mode(access | FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    if link(&f)? {
+        return Err(std::io::Error::from_raw_os_error(2));
+    }
+    Ok(f)
+}
+
+/// The file at `path` read whole, opened as itself (`open_as_itself`): a link there reads as
+/// not there (NotFound).
+pub fn read_as_itself(path: &Path, link: LinkJudge) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = open_as_itself(path, windows_sys::Win32::Foundation::GENERIC_READ, link)?;
+    let mut v = Vec::new();
+    f.read_to_end(&mut v)?;
+    Ok(v)
+}
+
 /// `final_path` of a folder or file already open.
 fn handle_final_path(f: &std::fs::File) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;

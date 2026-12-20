@@ -121,12 +121,15 @@ impl Prefs {
 /// command line writes presets into the same file (`presets save` / `delete`). A portable copy
 /// whose folder cannot be written reads its saved settings and writes nothing; one whose
 /// `VibeRename-data`, its `config` or `local`, or `local\journal`, is a link reads nothing either, so nothing
-/// is opened through the link.
+/// is opened through the link. Every other portable copy reads prefs.json as itself: a link there
+/// is never followed and the settings start as defaults. An installed copy reads it by path, as
+/// 0.2.5 did.
 pub fn window_store(mode: &portable::Mode, config: &std::path::Path) -> prefs::Store<Prefs> {
     match mode {
         portable::Mode::ReadOnly { dir } if portable::data_root_is_link(dir) => prefs::Store::blank(),
-        portable::Mode::ReadOnly { .. } => prefs::Store::memory_only(config.join("prefs.json")),
-        _ => prefs::Store::new(config.join("prefs.json")).locked(),
+        portable::Mode::ReadOnly { .. } => prefs::Store::memory_only(config.join("prefs.json")).as_itself(),
+        portable::Mode::Portable { .. } => prefs::Store::new(config.join("prefs.json")).locked().as_itself(),
+        portable::Mode::Installed => prefs::Store::new(config.join("prefs.json")).locked(),
     }
 }
 

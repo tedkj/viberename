@@ -572,8 +572,14 @@ impl App {
             worker,
             // Overlaps between batches judged by the folders the paths reach. A read-only portable
             // copy renames nothing, so it keeps no journal at all: even reading one opens its files
-            // (whether a batch runs), and its folder may lead elsewhere through a link.
-            journal: Arc::new(if matches!(deps.mode, Mode::ReadOnly { .. }) { Journal::held(deps.journal, None) } else { Journal::new(deps.journal).with_canon(crate::cli::window_canonical_batch) }),
+            // (whether a batch runs), and its folder may lead elsewhere through a link. A portable
+            // copy opens each journal file as itself, so a link planted in the folder is never read
+            // through; an installed copy reads by path as 0.2.5 did.
+            journal: Arc::new(if matches!(deps.mode, Mode::ReadOnly { .. }) {
+                Journal::held(deps.journal, None)
+            } else {
+                Journal::new(deps.journal).with_canon(crate::cli::window_canonical_batch).as_itself(matches!(deps.mode, Mode::Portable { .. }))
+            }),
             store: deps.prefs,
             pick: deps.pick_folder,
             copy: deps.copy,
@@ -2438,5 +2444,10 @@ impl App {
 
     pub fn journal_dir(&self) -> PathBuf {
         self.journal.dir().to_path_buf()
+    }
+
+    /// Whether the window opens its journal's files as themselves (a portable copy's).
+    pub fn journal_reads_as_itself(&self) -> bool {
+        self.journal.reads_as_itself()
     }
 }
