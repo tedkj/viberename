@@ -49,7 +49,7 @@ fn main() {
         // The servers a share path may name: the app's remembered places and the servers with a
         // drive letter mapped to them (the vibeware-cli library's `cli_guard`, read only when a
         // share path is checked).
-        let places = viberename::cli::SavedPlaces::new(paths.config.clone(), paths.local_data.clone());
+        let places = viberename::cli::SavedPlaces::new(paths.config.clone());
         let mut env = viberename::cli::Env {
             config: paths.config,
             local_data: paths.local_data,

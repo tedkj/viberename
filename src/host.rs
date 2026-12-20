@@ -78,15 +78,6 @@ pub fn open_url(url: &str) -> Result<(), String> {
     shell_open(url)
 }
 
-/// A folder in Explorer (or a file shown selected in its folder, with `select`).
-pub fn reveal(path: &Path, select: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let p = path.display().to_string().replace('"', "");
-    // explorer parses its own command line: the path goes in quotes (after /select, when selecting).
-    let arg = if select { format!("/select,\"{p}\"") } else { format!("\"{p}\"") };
-    explorer_command()?.raw_arg(arg).spawn().map(|_| ()).map_err(|e| format!("Could not open Explorer: {e}"))
-}
-
 /// Explorer by its full path (`<Windows>\explorer.exe`), started in System32. Every program the
 /// app starts goes by its full path: a bare "explorer.exe" is looked for in this exe's own folder
 /// (and the current one) first, Rust's std as CreateProcess, so on a stick or in the per-user

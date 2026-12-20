@@ -380,7 +380,7 @@ impl Stamp {
 fn same_time(a: u64, b: u64) -> bool {
     const QUARTER: u64 = 15 * 60 * 10_000_000;
     let d = a.abs_diff(b);
-    d % QUARTER == 0 && d <= 26 * 4 * QUARTER
+    d.is_multiple_of(QUARTER) && d <= 26 * 4 * QUARTER
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,7 +759,7 @@ impl Journal {
         self.dir.join(format!("{id}.run"))
     }
 
-    /// Take batch `id` for this process (CLI v2, the per-batch claim): its `<id>.run` file opened
+    /// Take batch `id` for this process (the per-batch claim): its `<id>.run` file opened
     /// with no sharing and deleted by the system when the handle closes, however the process ends
     /// (a kill too, so a dead claimer never blocks). Taken BEFORE the batch is read, by a rename,
     /// an undo and a recovery alike, so two processes never both rewrite one batch (a second
@@ -2038,7 +2038,7 @@ fn overlaps(a: &HashSet<String>, b: &HashSet<String>) -> bool {
 /// Does batch `b` touch `paths` (`plan::key`s): one of them is a path its items had or may have
 /// (`touched`: every name an unfinished batch's items may be under), or a folder of one, or the
 /// other way round (`overlaps`)? The command line's apply asks it of each interrupted batch, so
-/// one cut short blocks only a plan over its own items (CLI v2).
+/// one cut short blocks only a plan over its own items.
 pub fn touches(b: &Batch, paths: &HashSet<String>) -> bool {
     overlaps(&touched(b), paths)
 }
@@ -2121,7 +2121,7 @@ pub fn undo(j: &Journal, id: &str, mover: &mut dyn Mover, progress: &mut dyn FnM
 /// rename is ever left with nothing to take it back. The window's `undo` closes the batch once
 /// every item was looked at, as always.
 pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    // Claimed before the journal is read (CLI v2): another process undoing or recovering this
+    // Claimed before the journal is read: another process undoing or recovering this
     // batch now is busy, never a second writer of it.
     let _claim = take(j, id, "Another VibeRename is undoing or recovering this rename right now", "This batch is no longer in the history", "Nothing was undone")?;
     let all = j.all();
@@ -2442,7 +2442,7 @@ pub fn recover(j: &Journal, id: &str, finish: bool, mover: &mut dyn Mover, progr
     recovery(j, id, Want::Finish(finish), false, None, mover, progress).map(|r| r.0)
 }
 
-/// The names an interrupted batch ends with (`recover_to`), named by that end state (CLI v2): for
+/// The names an interrupted batch ends with (`recover_to`), named by that end state: for
 /// an interrupted undo, "roll back" puts the NEW names back, which "back to how it was" would
 /// hide from a caller who wants the old ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2478,7 +2478,7 @@ pub fn give_up(j: &Journal, id: &str, asked: Option<&Waiting>, mover: &mut dyn M
 }
 
 fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Waiting>, mover: &mut dyn Mover, progress: &mut dyn FnMut(usize, usize)) -> Result<(Report, bool), String> {
-    // Claimed before the batch is read (CLI v2): a second recoverer (the window's start dialog
+    // Claimed before the batch is read: a second recoverer (the window's start dialog
     // while the command line recovers, two command lines) is busy, and changes nothing. The log
     // held by a run of an older build is busy too.
     let gone = "The interrupted batch is no longer in the journal";

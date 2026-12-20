@@ -110,17 +110,16 @@ pub struct Env<'a> {
 /// VibeRename's remembered places: the servers of the window's last folder (prefs.json
 /// `folder`), read read-only through the capped reader, never through the window's store. Read
 /// once, when a share path is first checked. A journal batch makes no server known, not even for
-/// its own undo and recover; `local_data` is kept for the exe's call. The servers with a
-/// drive letter mapped to them are the guard's own (`connected`).
+/// its own undo and recover. The servers with a drive letter mapped to them are the guard's own
+/// (`connected`).
 pub struct SavedPlaces {
     pub config: PathBuf,
-    pub local_data: PathBuf,
     read: std::sync::OnceLock<Vec<String>>,
 }
 
 impl SavedPlaces {
-    pub fn new(config: PathBuf, local_data: PathBuf) -> SavedPlaces {
-        SavedPlaces { config, local_data, read: std::sync::OnceLock::new() }
+    pub fn new(config: PathBuf) -> SavedPlaces {
+        SavedPlaces { config, read: std::sync::OnceLock::new() }
     }
 }
 
@@ -573,7 +572,7 @@ pub fn execute(args: &[OsString], env: &mut Env) -> (String, i32) {
             return core::Outcome { result: d.result, error: d.error.map(|e| *e) };
         }
         let mut out = body(call, &mut call_env);
-        // WISHLIST SOFTEN: a command that did its job without the window's settings says so; one
+        // A command that did its job without the window's settings says so; one
         // that was refused says so too (the refusal it explains best: a folder on a server known
         // only from the window's last folder, `unknown_server`), in a result beside the error. A
         // wrong line (usage) keeps no result.
@@ -2926,7 +2925,7 @@ fn claim(plans: OwnFolder, id: &str, j: &Journal) -> Result<Claim, Doc> {
     let busy = || Doc::fail("busy", "Another apply of this plan is running, so nothing was renamed.".into()).also("state", "running");
     let io = |e: &AtError| Doc::fail("io", "The plan could not be marked as applied, so nothing was renamed.".into()).also("detail", at_words(e));
     let applied = |batch: Option<&str>| {
-        // A plan whose apply was cut short says so, with its batch for recover (CLI v2: it said
+        // A plan whose apply was cut short says so, with its batch for recover (it used to say
         // `done`); any other mark is a plan applied, its batch (when known) in detail for undo.
         if let Some(b) = batch.filter(|b| is_batch_id(b)).and_then(|b| j.load(b)).filter(|b| b.unfinished()) {
             return Doc::fail("refused", "This plan's apply was interrupted (error.items names its batch), so it is not applied again; nothing was renamed.".into()).also("state", "interrupted").also("items", batch_items(&[&b]));
@@ -2980,7 +2979,7 @@ fn claim(plans: OwnFolder, id: &str, j: &Journal) -> Result<Claim, Doc> {
 }
 /// The batches cut short (or being run by another process now) that touch these rows: every
 /// path they name before and after (`apply::touches`). A rename over the items of one cut short
-/// could leave its recovery unsure; one anywhere else is no reason to wait (CLI v2: the old
+/// could leave its recovery unsure; one anywhere else is no reason to wait (an older
 /// refusal blocked every apply on every folder until a person opened the window). A finished batch
 /// that is claimed right now (the window undoing it: it still says done until its first save) is
 /// running too.
@@ -4471,7 +4470,7 @@ fn stop_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
                     settled.map_or("failed", runs::RunState::word).to_string()
                 }
             },
-            // A copy this companion may not open (an elevated one): F6, never a way round it.
+            // A copy this companion may not open (an elevated one): refused, never a way round it.
             Err(d) if d.error.as_ref().is_some_and(|e| e.state == Some("needs_admin")) => {
                 return Ok(Doc::fail("refused", "The run did not answer within 10 seconds, and its process can only be ended by an elevated companion.".into())
                     .also("state", "needs_admin")
