@@ -2240,7 +2240,15 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
         return Ok(r);
     }
     b.state = State::Undoing;
-    let failed = run_moves(j, &mut b, &mut cur, &want, true, mover, progress).map_err(|e| format!("Nothing was undone: {e}"))?;
+    // Nothing moved when the run could not start (its log not opened after the batch was saved as
+    // Undoing): the batch goes back as it was read, so it never looks like an undo cut short.
+    let failed = match run_moves(j, &mut b, &mut cur, &want, true, mover, progress) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = j.save(&all[pos]);
+            return Err(format!("Nothing was undone: {e}"));
+        }
+    };
     let mut r = report(&b, &cur, &want, &failed);
     r.skipped = skipped;
     r.still = still;
