@@ -594,7 +594,14 @@ impl App {
         ui.set_portable_tip(
             match &app.mode {
                 Mode::Portable { .. } => format!("Settings and the undo journal are kept in {data}. {PORTABLE_TRACE}"),
-                Mode::ReadOnly { .. } => format!("{data} cannot be written: settings are kept until VibeRename closes, and nothing can be renamed, because Undo needs its journal there. {PORTABLE_TRACE}"),
+                // A link is named as the reason (the folder itself may well be writable): its store
+                // reads nothing (`lib::window_store` gives it one with no file), so the folder that
+                // is the link is looked up only then.
+                Mode::ReadOnly { dir } => {
+                    let link = if app.store.path().as_os_str().is_empty() { crate::portable::data_link(dir) } else { None };
+                    let why = link.map_or_else(|| format!("{data} cannot be written"), |l| format!("{} is a link to another place, which this copy cannot use, so its saved settings were not read", l.display()));
+                    format!("{why}: settings are kept until VibeRename closes, and nothing can be renamed, because Undo needs its journal there. {PORTABLE_TRACE}")
+                }
                 Mode::Installed => String::new(),
             }
             .into(),
@@ -1712,7 +1719,7 @@ impl App {
             // A batch cut short over these items (Later at start) is settled first: a rename over
             // them now could make its recovery rename the wrong files.
             if apply::interrupted_over(&j, &renames) {
-                return Err("An interrupted rename of these items must be finished or rolled back first".into());
+                return Err("An interrupted rename of these items must be finished or rolled back first: start VibeRename again to be asked about it".into());
             }
             // The preview is a plan: an item changed since stays out, with its reason.
             let verdicts = apply::changed_since(&renames, &seen);
