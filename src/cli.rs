@@ -437,7 +437,7 @@ const STOP: core::Cmd = core::Cmd {
 
 const RUNS: core::Cmd = core::Cmd {
     purpose: "Lists the background applies' run files, newest first.",
-    result: "runs [ { id, file, state, stale, quiet_ms, plan, batch, progress { done, total }, summary } ], runs_total, skipped (run files that could not be read), more. A run whose process is gone is marked interrupted (or failed) as it is listed. Run files go 30 days after they were made.",
+    result: "runs [ { id, file, state, stale, quiet_ms, plan, batch, progress { done, total }, summary } ], runs_total, cut (true when the runs folder held more entries than one listing reads: runs_total is then only the runs among those read, at least that many), skipped (run files that could not be read), more. A run whose process is gone is marked interrupted (or failed) as it is listed. Run files go 30 days after they were made.",
     ..core::RUNS
 };
 
@@ -4521,7 +4521,13 @@ fn runs_cmd(p: &core::Parsed, call: &core::Call, env: &Env) -> Result<Doc, Doc> 
         let r = rebuild_run(&run.doc, &cfg).filter(|r| r.id == id)?;
         Some(o! { "id": id, "file": path_j(file), "state": r.state, "stale": stale, "quiet_ms": run.quiet_ms(), "plan": r.plan.as_str(), "batch": r.batch.clone(), "progress": o! { "done": r.done, "total": r.total }, "summary": run_summary(&r) })
     })?;
-    Ok(Doc::ok(o! { "runs": J::Arr(listing.rows), "runs_total": listing.total, "skipped": listing.skipped, "more": listing.more }))
+    Ok(Doc::ok(runs_result(listing)))
+}
+
+/// `runs`' result from the listing. `cut`: the runs folder held more entries than one listing
+/// reads, so `runs_total` counts only the runs among those read (there are at least that many).
+fn runs_result(listing: runs::Listing<J>) -> J {
+    o! { "runs": J::Arr(listing.rows), "runs_total": listing.total, "cut": listing.cut, "skipped": listing.skipped, "more": listing.more }
 }
 
 // ---------- time ----------
