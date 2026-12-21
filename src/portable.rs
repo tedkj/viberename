@@ -255,14 +255,13 @@ pub fn data_root_is_link(dir: &Path) -> bool {
 
 /// The link `data_root_is_link` found: `<dir>\VibeRename-data` itself, `config` or `local` right
 /// under it, or `local\journal`, which the window reads at start by a plain path. None when all
-/// four are folders or missing.
+/// four are folders or missing. Only a symbolic link or a junction is a link (std's `is_symlink`
+/// is true for both): a folder OneDrive keeps in step is a reparse point too, but leads nowhere else.
 pub fn data_link(dir: &Path) -> Option<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let data = dir.join(DATA);
     [data.clone(), data.join("config"), data.join("local"), data.join("local").join("journal")]
         .into_iter()
-        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0))
+        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
 }
 
 /// The drive letter a path is on (`C` for `C:\x`), None for a share or anything else.
