@@ -74,6 +74,13 @@ pub fn temp_name(from: &str, taken: &HashSet<String>, start: u32) -> String {
     }
 }
 
+/// Is `t` a temporary name `temp_name` makes of `from`: `<from>.viberename-<n>`, or one made of such
+/// a name again (a recovery that parks an item still in its temporary name)?
+pub fn is_temp_name(t: &str, from: &str) -> bool {
+    let Some(mut parts) = t.strip_prefix(from).map(|r| r.split(".viberename-")) else { return false };
+    parts.next() == Some("") && t.len() > from.len() && parts.all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
 /// Plan `moves`. `existing`: the names in each folder now (by `key(dir)`), so temporary names
 /// avoid them. Moves that change nothing are left out. Two moves of one item, or two moves to
 /// one name, are refused: the preview must not let them through.

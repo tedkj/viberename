@@ -1247,8 +1247,9 @@ pub fn journal_name(n: &str) -> bool {
 /// folder makes the batch damaged. An item in a subfolder of it is not, with
 /// or without an item in the folder itself. Items dropped from several folders name none, so
 /// such a journal is bound only as the rest of this says. An old name that is a device name
-/// (`CON`, `NUL`, `COM1`) is taken only with the item's file id, so Undo renames onto it only
-/// the very file it renamed.
+/// (`CON`, `NUL`, `COM1`) is taken only with the item's file id, or its stamp where the drive gave
+/// no id, so Undo renames onto it only the very file it renamed; and a temporary name that is one
+/// (`aux.c.viberename-1`) only when it is made of the item's own old name.
 pub fn sound(b: &Batch, id: &str) -> bool {
     let n = b.items.len();
     // One pass over the items and one over the roots, whatever the journal holds (`load`
@@ -1278,9 +1279,9 @@ pub fn sound(b: &Batch, id: &str) -> bool {
         && b.items.iter().all(|it| {
             plain(&it.dir)
                 && journal_name(&it.from)
-                && (it.id.is_some() || !reserved(&it.from))
+                && (it.id.is_some() || it.stamp.is_some() || !reserved(&it.from))
                 && (it.to == it.from || names::name_problem(&it.to).is_none())
-                && it.temp.as_deref().is_none_or(|t| names::name_problem(t).is_none())
+                && it.temp.as_deref().is_none_or(|t| names::name_problem(t).is_none() || (reserved(t) && plan::is_temp_name(t, &it.from)))
         })
 }
 

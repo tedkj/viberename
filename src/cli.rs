@@ -2178,9 +2178,10 @@ fn own_temp_name(s: &str) -> bool {
     s.len() == 17 && s.starts_with('~') && s.ends_with(".tmp") && s[1..13].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A plan as this app writes it: its own id, every folder a full path without `.` or `..`, every
-/// old name one name (`apply::journal_name`), every new name of a row to rename a good one. Any
-/// other file is not taken (damaged, or not a plan).
+/// A plan as this app writes it: its own id, every folder a full path without `.` or `..`, for a
+/// row to rename an old name that is one name (`apply::journal_name`) and a good new one. Any
+/// other file is not taken (damaged, or not a plan). A row that keeps its name may hold one Windows
+/// does not allow (`12:30.jpg`, made by another system): it is listed, never renamed.
 fn sound_plan(p: &PlanFile) -> bool {
     let plain = |d: &Path| d.is_absolute() && !d.components().any(|c| matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir));
     p.app == APP_NAME
@@ -2188,9 +2189,8 @@ fn sound_plan(p: &PlanFile) -> bool {
         && is_plan_id(&p.id)
         && p.items.iter().all(|it| {
             plain(&it.dir)
-                && apply::journal_name(&it.from)
                 && ["rename", "unchanged", "conflict", "invalid"].contains(&it.status.as_str())
-                && (it.status != "rename" || (it.to != it.from && names::name_problem(&it.to).is_none()))
+                && (it.status != "rename" || (apply::journal_name(&it.from) && it.to != it.from && names::name_problem(&it.to).is_none()))
         })
 }
 

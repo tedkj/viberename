@@ -203,6 +203,10 @@ pub fn compute(job: &Job, order: &[u32], cancelled: &dyn Fn() -> bool) -> Option
             (Status::Unchanged, String::new())
         } else if en.lossy {
             (Status::Invalid, "This name holds a character VibeRename cannot read; rename it in Explorer".into())
+        } else if !crate::apply::journal_name(&en.name) {
+            // Written by another system (`12:30.jpg`): no rename here can reach it, and the journal
+            // takes no such name, so with it in the batch Undo would be lost for every item.
+            (Status::Invalid, "Its name now holds a character Windows does not allow, so VibeRename cannot rename it".into())
         } else if let Some(p) = names::name_problem(&r.new) {
             (Status::Invalid, p.hint())
         } else if let Some(p) = names::path_problem(folder_len[en.folder as usize] + 1 + utf16(&r.new)) {
