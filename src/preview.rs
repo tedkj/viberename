@@ -313,8 +313,10 @@ pub struct OwnPlaces {
 pub fn own_places(l: &Listing, own: &[std::path::PathBuf], exe_dir: Option<&std::path::Path>) -> OwnPlaces {
     use crate::plan::key;
     // An own folder is opened as itself: one that is a link is skipped (its text still counts in
-    // `keep_own`), so nothing is read through a link put there, which may lead to a server.
-    let own: Vec<(std::path::PathBuf, Option<(u64, u128)>)> = own.iter().filter_map(|o| fsx::final_path_not_a_link(o)).collect();
+    // `keep_own`), so nothing is read through a link put there, which may lead to a server. One not
+    // on this PC (a profile kept on a server) is not opened either, as the command line does not:
+    // a server that is away would hold up every listing.
+    let own: Vec<(std::path::PathBuf, Option<(u64, u128)>)> = own.iter().filter(|o| crate::cli_guard::on_this_pc(o)).filter_map(|o| fsx::final_path_not_a_link(o)).collect();
     let ids: Vec<(u64, u128)> = own.iter().filter_map(|(_, id)| *id).collect();
     let index: HashMap<String, usize> = l.folders.iter().enumerate().map(|(i, f)| (key(&f.path), i)).collect();
     let mut folders: Vec<Option<std::path::PathBuf>> = Vec::with_capacity(l.folders.len());
