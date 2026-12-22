@@ -49,7 +49,7 @@ serde_json = "1"
 minisign-verify = "0.3"
 # The command line's shared plumbing (cli_core, cli_guard, cli_runs): one library for every
 # VibeWare app, from its public repository at a pinned commit.
-vibeware-cli = { git = "https://github.com/tedkj/vibeware-cli", rev = "841830e701dec2d340a4c8cd8ed68f0d18f8b694" }
+vibeware-cli = { git = "https://github.com/tedkj/vibeware-cli", rev = "e7c3763ce8aa3ab3a881965813104039f2d36947" }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
