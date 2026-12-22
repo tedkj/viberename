@@ -396,7 +396,7 @@ const HISTORY: core::Cmd = core::Cmd {
         core::Opt::value("--limit", core::Type::Number { min: 0, max: LIMIT_MAX }, core::Def::None, "At most this many batches (default 20), or with an id this many items (default 200); the _total key and more say what was cut."),
     ],
     examples: &["history", "history --all", "history 001795410101846-17420-000"],
-    result: "summary, then batches [ { id, time, folder, state, files, folders, partly_undone, given_up, can_undo_now, blocked, blocked_detail } ], batches_total, more: blocked is a code (as undo's error.state) or null, blocked_detail the engine's words. An interrupted (or running) batch is { id, time, folder, state, kind, items, waiting { reason, at, items } or null, going }. With an id: summary, then batch { id, time, folder, state, kind, going, counts { items, new_names }, items [ { from, to, now, name (old, new or temporary), given_up } ], items_total, more }. time is null when it cannot be told. going says whether a VibeRename is running an interrupted batch right now, as its claim file shows in the journal folder's listing (true, false, or null when that cannot be told: a leftover from before this PC started, say); it is for showing only: undo and recover leave the deciding to the batch's claim itself, and answer busy only when another VibeRename really holds it. While a batch runs, its log can be read, so new_names counts what is renamed so far.",
+    result: "summary, then batches [ { id, time, folder, state, files, folders, partly_undone, given_up, can_undo_now, blocked, blocked_detail } ], batches_total, damaged, more: blocked is a code (as undo's error.state) or null, blocked_detail the engine's words. damaged counts the batch files in the journal that could not be read: they are not in batches (0: none). An interrupted (or running) batch is { id, time, folder, state, kind, items, waiting { reason, at, items } or null, going }. With an id: summary, then batch { id, time, folder, state, kind, going, counts { items, new_names }, items [ { from, to, now, name (old, new or temporary), given_up } ], items_total, more }. time is null when it cannot be told. going says whether a VibeRename is running an interrupted batch right now, as its claim file shows in the journal folder's listing (true, false, or null when that cannot be told: a leftover from before this PC started, say); it is for showing only: undo and recover leave the deciding to the batch's claim itself, and answer busy only when another VibeRename really holds it. While a batch runs, its log can be read, so new_names counts what is renamed so far.",
     values: &[("state", &["done", "partly_undone", "undone", "interrupted", "running"])],
     not_together: &[&["id", "--all"]],
     default_notes: &[("--limit", "20 batches; with an id, 200 items")],
@@ -3671,11 +3671,13 @@ fn history_cmd(p: &core::Parsed, env: &Env) -> Result<Doc, Doc> {
     let j = journal(env, false)?;
     let limit = limit(p, BATCHES_LIMIT);
     let all = p.flag("--all");
+    // Batch files that do not read are said, never left out in silence.
+    let (kept, damaged) = j.read_all().map_err(|e| Doc::fail("io", "VibeRename's journal folder could not be listed, so its batches are not known.".into()).also("path", path_j(j.dir())).also("detail", core::os_words(&e)))?;
     let summaries: HashMap<String, apply::Summary> = apply::summaries(&j, false).into_iter().map(|s| (s.id.clone(), s)).collect();
     let mut rows: Vec<J> = Vec::new();
     // Newest first, as the journal lists them; read once each (an unfinished one's `live` opens
     // its log, once).
-    for b in j.all() {
+    for b in kept {
         // An interrupted (or running) batch is always listed: it is what an
         // apply's refusal names and what recover settles. --all adds the undone ones and those
         // with nothing left to undo.
@@ -3722,9 +3724,12 @@ fn history_cmd(p: &core::Parsed, env: &Env) -> Result<Doc, Doc> {
     }
     let interrupted = rows.iter().filter(|r| r.get("kind").is_some()).count();
     let undoable = rows.iter().filter(|r| matches!(r.get("can_undo_now"), Some(J::Bool(true)))).count();
-    let summary = format!("{} batches: {undoable} can be undone now, {interrupted} interrupted or running.", rows.len());
+    let mut summary = format!("{} batches: {undoable} can be undone now, {interrupted} interrupted or running.", rows.len());
+    if damaged > 0 {
+        summary.push_str(&format!(" {damaged} more could not be read (damaged) and {} not listed.", if damaged == 1 { "is" } else { "are" }));
+    }
     let (batches, total) = capped(rows, limit);
-    Ok(Doc::ok(o! { "summary": summary, "batches": batches, "batches_total": total, "more": total > limit }))
+    Ok(Doc::ok(o! { "summary": summary, "batches": batches, "batches_total": total, "damaged": damaged, "more": total > limit }))
 }
 
 /// `history <id>`: one batch and its items, where each is by the journal (its log too, for one

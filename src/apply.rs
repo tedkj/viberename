@@ -965,24 +965,25 @@ impl Journal {
 
     /// Every batch on disk, newest first (ids sort by time).
     pub fn all(&self) -> Vec<Batch> {
-        self.read_all().0
+        self.read_all().unwrap_or_default().0
     }
 
     /// Every batch on disk that reads, newest first, and how many cannot be read now or are
     /// garbled. Those are left exactly as they are (never written over, never pruned); start
-    /// tells the user. One pass over the files.
-    fn read_all(&self) -> (Vec<Batch>, usize) {
+    /// tells the user. One pass over the files. A folder that is not there holds none; one that
+    /// cannot be listed is an error.
+    pub fn read_all(&self) -> std::io::Result<(Vec<Batch>, usize)> {
         let names: Vec<std::ffi::OsString> = match &self.store {
             Store::Path => {
-                let Ok(rd) = std::fs::read_dir(&self.dir) else { return (Vec::new(), 0) };
+                let rd = match std::fs::read_dir(&self.dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+                    r => r?,
+                };
                 rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect()
             }
             // The held folder's own listing, by its handle.
-            Store::Held(o) => match o.list(JOURNAL_LIST) {
-                Ok(l) => l.entries.into_iter().map(|e| e.name).collect(),
-                Err(_) => return (Vec::new(), 0),
-            },
-            Store::Absent => return (Vec::new(), 0),
+            Store::Held(o) => o.list(JOURNAL_LIST).map_err(at_io)?.entries.into_iter().map(|e| e.name).collect(),
+            Store::Absent => return Ok((Vec::new(), 0)),
         };
         let mut ids: Vec<String> = names.iter().filter_map(|n| n.to_str().and_then(|n| n.strip_suffix(".json")).map(String::from)).collect();
         ids.sort();
@@ -996,13 +997,13 @@ impl Journal {
                 b
             })
             .collect();
-        (all, damaged)
+        Ok((all, damaged))
     }
 
     /// What start needs, from one read of the journal: the batches cut short (`unfinished`) and
     /// how many batches cannot be read.
     pub fn at_start(&self) -> (Vec<Batch>, usize) {
-        let (all, damaged) = self.read_all();
+        let (all, damaged) = self.read_all().unwrap_or_default();
         (self.cut_short(all), damaged)
     }
 
