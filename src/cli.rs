@@ -799,6 +799,14 @@ fn untouchable(env: &Env, inside: bool, item: &Path, is_dir: bool) -> bool {
             })
 }
 
+/// Is the row a portable copy's own `portable` file, the one beside its exe that keeps it portable?
+/// By the folder's text and by where it really is, as the window tells it (`preview::keep_own`).
+fn own_marker(env: &Env, folder: &Path, e: &scan::Entry) -> bool {
+    !e.is_dir
+        && crate::portable::is_marker(e.name.as_ref())
+        && env.portable.as_deref().is_some_and(|d| plan::key(d) == plan::key(folder) || fsx::final_path(d).is_some_and(|d| fsx::final_path(folder).is_some_and(|f| plan::key(&f) == plan::key(&d))))
+}
+
 /// Is the folder (plain, from a scan or a plan) one of the app's own or inside one? A path the
 /// rule does not take counts as inside.
 fn folder_inside_own(env: &Env, folder: &Path) -> bool {
@@ -2580,9 +2588,9 @@ fn derive(env: &Env, source: &Source, view: &ViewOpts, compiled: Vec<rules::Comp
     // refused, those folders in `error.items`. (a) an item found inside the app's folders (a scan
     // with --subfolders and --hidden goes there): listed as invalid with its note, so the plan is
     // not ready, as the window lists an item it will not rename (a name it cannot read) and keeps
-    // Rename off. Each folder is asked once.
+    // Rename off; so is a portable copy's own `portable` file. Each folder is asked once.
     let mut inside: HashMap<u32, bool> = HashMap::new();
-    let mut own_rows: HashSet<u32> = HashSet::new();
+    let mut own_rows: HashMap<u32, &str> = HashMap::new();
     let mut moving: Vec<J> = Vec::new();
     for r in pv.rows.iter().filter(|r| r.status.renames()) {
         let e = &l.entries[r.entry as usize];
@@ -2591,7 +2599,9 @@ fn derive(env: &Env, source: &Source, view: &ViewOpts, compiled: Vec<rules::Comp
         if e.is_dir && checked(env, &item).is_ok_and(|c| holds_own(env, &c)) {
             moving.push(path_j(&item));
         } else if untouchable(env, folder_in, &item, e.is_dir) {
-            own_rows.insert(r.entry);
+            own_rows.insert(r.entry, "Inside VibeRename's own folders, which it does not rename");
+        } else if own_marker(env, &l.folders[e.folder as usize].path, e) {
+            own_rows.insert(r.entry, "The file that keeps this copy of VibeRename portable");
         }
     }
     if !moving.is_empty() {
@@ -2647,9 +2657,9 @@ fn derive(env: &Env, source: &Source, view: &ViewOpts, compiled: Vec<rules::Comp
             from: e.name.clone(),
             to: r.new.clone(),
             is_dir: e.is_dir,
-            status: if own_rows.contains(&r.entry) { "invalid".into() } else { status_word(r.status).into() },
-            note: if own_rows.contains(&r.entry) {
-                "Inside VibeRename's own folders, which it does not rename".into()
+            status: if own_rows.contains_key(&r.entry) { "invalid".into() } else { status_word(r.status).into() },
+            note: if let Some(why) = own_rows.get(&r.entry) {
+                (*why).into()
             } else if r.status == Status::Excluded {
                 "left out".into()
             } else if r.status == Status::Fallback && e.is_link {
@@ -2661,7 +2671,7 @@ fn derive(env: &Env, source: &Source, view: &ViewOpts, compiled: Vec<rules::Comp
             modified: e.modified,
             id,
             lossy: e.lossy,
-            flag: if own_rows.contains(&r.entry) { None } else { row_flag(r.status, e.is_link) },
+            flag: if own_rows.contains_key(&r.entry) { None } else { row_flag(r.status, e.is_link) },
         });
     }
     Ok(Derived {
