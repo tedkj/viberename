@@ -129,28 +129,26 @@ pub fn execute(
     let mut done = 0;
     let mut failed: HashMap<usize, String> = HashMap::new();
     for g in &plan.groups {
-        let mut run = GroupRun { dir: &g.dir, mover: &mut *mover, sink: &mut *sink, cur: &mut *cur, failed: &mut failed, members: Vec::new(), from: HashMap::new(), to: HashMap::new() };
+        let mut run = GroupRun { dir: &g.dir, mover: &mut *mover, sink: &mut *sink, cur: &mut *cur, failed: &mut failed, members: Vec::with_capacity(g.items.len()), items: HashMap::with_capacity(g.items.len()) };
         for it in &g.items {
             let b = ids[it.id];
             run.members.push(b);
-            run.from.insert(b, it.from.clone());
-            run.to.insert(b, it.to.clone());
+            run.items.insert(b, it);
         }
-        let parked: Vec<(usize, String)> = g.items.iter().filter_map(|it| it.temp.clone().map(|t| (ids[it.id], t))).collect();
-        let direct: Vec<usize> = g.items.iter().filter(|it| it.temp.is_none()).map(|it| ids[it.id]).collect();
+        let parked = g.items.iter().filter_map(|it| it.temp.as_deref().map(|t| (ids[it.id], t)));
 
         // 1. Into the temporary names.
         let mut in_temp: Vec<usize> = Vec::new();
-        for (b, t) in &parked {
-            if run.park(*b, t) {
-                in_temp.push(*b);
+        for (b, t) in parked.clone() {
+            if run.park(b, t) {
+                in_temp.push(b);
             }
         }
         let parked_ok: HashSet<usize> = in_temp.iter().copied().collect();
         // 2. The direct renames.
-        for &b in &direct {
-            let (from, to) = (run.from[&b].clone(), run.to[&b].clone());
-            match run.mv(b, &from, &to) {
+        for b in g.items.iter().filter(|it| it.temp.is_none()).map(|it| ids[it.id]) {
+            let it = run.items[&b];
+            match run.mv(b, &it.from, &it.to) {
                 Ok(()) => {}
                 Err(e) => run.fail(b, e.reason()),
             }
@@ -162,29 +160,30 @@ pub fn execute(
         // (A worklist over the names: linear however long the chain.)
         let mut wanting: HashMap<String, Vec<usize>> = HashMap::new();
         for &b in &in_temp {
-            wanting.entry(fold(&run.to[&b])).or_default().push(b);
+            wanting.entry(fold(&run.items[&b].to)).or_default().push(b);
         }
-        let mut queue: Vec<String> = run.members.iter().filter(|b| run.cur[**b] == run.from[*b]).map(|b| fold(&run.from[b])).collect();
+        let mut queue: Vec<String> = run.members.iter().filter(|b| run.cur[**b] == run.items[*b].from).map(|b| fold(&run.items[b].from)).collect();
         let mut doomed: Vec<usize> = Vec::new();
         let mut is_doomed: HashSet<usize> = HashSet::new();
         while let Some(name) = queue.pop() {
             for &b in wanting.get(&name).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if is_doomed.insert(b) {
                     doomed.push(b);
-                    queue.push(fold(&run.from[&b]));
+                    queue.push(fold(&run.items[&b].from));
                 }
             }
         }
         for &b in &doomed {
-            let reason = format!("its new name {} is still taken by an item that could not be renamed", run.to[&b]);
+            let reason = format!("its new name {} is still taken by an item that could not be renamed", run.items[&b].to);
             run.fail(b, reason);
             run.go_home(b, &mut HashSet::new());
             done += 1;
             progress(done, total);
         }
         for &b in in_temp.iter().filter(|b| !is_doomed.contains(b)) {
-            let (now, to) = (run.cur[b].clone(), run.to[&b].clone());
-            if let Err(e) = run.mv(b, &now, &to) {
+            let now = run.cur[b].clone();
+            let it = run.items[&b];
+            if let Err(e) = run.mv(b, &now, &it.to) {
                 run.fail(b, e.reason());
                 run.go_home(b, &mut HashSet::new());
             }
@@ -192,8 +191,8 @@ pub fn execute(
             progress(done, total);
         }
         // Parked items that never got out of their old name already counted as failed above.
-        for (b, _) in &parked {
-            if !parked_ok.contains(b) {
+        for (b, _) in parked {
+            if !parked_ok.contains(&b) {
                 done += 1;
                 progress(done, total);
             }
@@ -209,8 +208,8 @@ struct GroupRun<'a> {
     cur: &'a mut [String],
     failed: &'a mut HashMap<usize, String>,
     members: Vec<usize>,
-    from: HashMap<usize, String>,
-    to: HashMap<usize, String>,
+    // Undo and recovery can run just part of a batch. Borrow its planned names by batch index.
+    items: HashMap<usize, &'a plan::Item>,
 }
 
 impl GroupRun<'_> {
@@ -234,25 +233,27 @@ impl GroupRun<'_> {
         let mut s: HashSet<String> = HashSet::new();
         for b in &self.members {
             s.insert(fold(&self.cur[*b]));
-            s.insert(fold(&self.from[b]));
-            s.insert(fold(&self.to[b]));
+            let it = self.items[b];
+            s.insert(fold(&it.from));
+            s.insert(fold(&it.to));
         }
         s
     }
 
     /// Into a temporary name; a name that turned out to be taken is answered with the next one.
     fn park(&mut self, b: usize, first: &str) -> bool {
-        let from = self.from[&b].clone();
-        let mut t = first.to_string();
+        let it = self.items[&b];
+        let from = it.from.as_str();
+        let mut t = std::borrow::Cow::Borrowed(first);
         // Built only if the planned name is taken (it costs a pass over the folder's items).
         let mut tried: Option<HashSet<String>> = None;
         for _ in 0..20 {
-            match self.mv(b, &from, &t) {
+            match self.mv(b, from, &t) {
                 Ok(()) => return true,
                 Err(e) if e.exists() => {
                     let set = tried.get_or_insert_with(|| self.busy());
                     set.insert(fold(&t));
-                    t = plan::temp_name(&from, set, 1);
+                    t = std::borrow::Cow::Owned(plan::temp_name(from, set, 1));
                 }
                 Err(e) => {
                     self.fail(b, e.reason());
@@ -268,25 +269,26 @@ impl GroupRun<'_> {
     /// aside first (and goes home too). Whatever cannot go home stays where it is, and the
     /// failure says so.
     fn go_home(&mut self, b: usize, seen: &mut HashSet<usize>) {
-        let from = self.from[&b].clone();
+        let it = self.items[&b];
+        let from = it.from.as_str();
         if self.cur[b] == from {
             return;
         }
         seen.insert(b);
         let now = self.cur[b].clone();
-        match self.mv(b, &now, &from) {
+        match self.mv(b, &now, from) {
             Ok(()) => return,
             Err(e) if e.exists() => {
-                let occupant = self.members.iter().copied().find(|&k| k != b && !seen.contains(&k) && fold(&self.cur[k]) == fold(&from));
+                let occupant = self.members.iter().copied().find(|&k| k != b && !seen.contains(&k) && fold(&self.cur[k]) == fold(from));
                 if let Some(k) = occupant {
                     let busy = self.busy();
-                    let t = plan::temp_name(&self.from[&k], &busy, 1);
+                    let t = plan::temp_name(&self.items[&k].from, &busy, 1);
                     let kn = self.cur[k].clone();
                     if self.mv(k, &kn, &t).is_ok() {
-                        let to_k = self.to[&k].clone();
+                        let to_k = &self.items[&k].to;
                         self.fail(k, format!("put back: {from} had to get its old name back, and {to_k} was it"));
                         let now = self.cur[b].clone();
-                        if self.mv(b, &now, &from).is_ok() {
+                        if self.mv(b, &now, from).is_ok() {
                             self.go_home(k, seen);
                             return;
                         }

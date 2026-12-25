@@ -95,6 +95,10 @@ unsafe extern "system" {
 /// that table: it folds ς/Σ, ı/I, µ/Μ that NTFS keeps apart and misses ᾀ/ᾈ that NTFS joins.
 /// One unit to one, so `ß` stays `ß`; surrogates map to themselves, so pairs survive.
 pub fn fold(s: &str) -> String {
+    // ASCII already uses the same mapping below. Skip the UTF-16 buffer and round trip.
+    if s.is_ascii() {
+        return s.to_ascii_uppercase();
+    }
     let up: Vec<u16> = s.encode_utf16().map(|u| if u < 0x80 { (u as u8).to_ascii_uppercase() as u16 } else { unsafe { RtlUpcaseUnicodeChar(u) } }).collect();
     String::from_utf16_lossy(&up)
 }
