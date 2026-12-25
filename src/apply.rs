@@ -2640,7 +2640,7 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
         }
     }
     let left: HashSet<usize> = missing.iter().copied().collect();
-    let want: Vec<(usize, String)> = b
+    let mut want: Vec<(usize, String)> = b
         .items
         .iter()
         .enumerate()
@@ -2656,7 +2656,17 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
         .collect();
     // An item left where it is keeps its journal word, which may not hold it: if this run is
     // cut short too, the next recovery must not take that word, in any session.
-    let failed = run_moves(j, &mut b, &mut cur, &want, missing.is_empty(), mover, progress).map_err(|e| format!("Nothing was changed: {e}"))?;
+    let mut failed = run_moves(j, &mut b, &mut cur, &want, missing.is_empty(), mover, progress).map_err(|e| format!("Nothing was changed: {e}"))?;
+    // Putting an earlier failure back at its old name settles the journal. The user
+    // still asked for the new name, so the report must count it among the exceptions.
+    if renaming && finish {
+        for (i, target) in &mut want {
+            if let Some(why) = b.failed.get(i) && cur[*i] == *target {
+                target.clone_from(&b.items[*i].to);
+                failed.entry(*i).or_insert_with(|| why.clone());
+            }
+        }
+    }
     let mut r = report(&b, &cur, &want, &failed);
     let dirs = dirs_now(&b.items, &cur);
     // An undo's item whose folder does not answer (a drive unplugged, a share down) is not
