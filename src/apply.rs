@@ -1531,7 +1531,7 @@ pub struct Report {
     /// Give up found more out of reach than the question said: nothing was done, and
     /// this is the batch to ask about again, with the new number.
     pub ask_again: Option<Box<Batch>>,
-    /// Rename: the items moved as the report says, but the journal could not be finished (why,
+    /// Rename or Undo: the items moved as the report says, but the journal could not be finished (why,
     /// in words): the batch stays unfinished on disk, so the next start finishes or rolls it back.
     /// The window shows it as the error it always was; the command line reports what moved.
     pub unfinished: Option<String>,
@@ -2326,7 +2326,15 @@ pub fn undo_with(j: &Journal, id: &str, keep: bool, mover: &mut dyn Mover, progr
     b.state = if still == 0 && !kept && !open { State::Undone } else { State::Done };
     b.partly = if kept { b.partly } else if open { b.partly || r.ok > 0 } else { still > 0 && (b.partly || r.ok > 0) };
     b.at = cur;
-    j.save(&b).map_err(|e| format!("Undone, but the journal could not be finished ({e})"))?;
+    if let Err(e) = j.save(&b) {
+        let why = format!("Undone, but the journal could not be finished ({e})");
+        if !keep || r.moved.is_empty() {
+            return Err(why);
+        }
+        // The command line still needs to report the moves. Keep the log for recovery.
+        r.unfinished = Some(why);
+        return Ok(r);
+    }
     j.drop_log(&b.id);
     Ok(r)
 }
