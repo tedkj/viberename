@@ -125,28 +125,28 @@ pub struct Slot<'a> {
     pub new: Option<&'a str>,
 }
 
-impl Slot<'_> {
-    fn last(&self) -> &str {
-        self.new.unwrap_or(self.current)
-    }
-}
-
 /// For each renamed slot of one folder, the first other slot that would end up with the same
 /// name (case-blind), or None. Every entry ends with one name: its new one, or the one it keeps.
 /// Slots that keep their name are never blamed: the renamed one is what has to change.
 pub fn clashes(slots: &[Slot]) -> Vec<Option<usize>> {
-    let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(slots.len());
+    // A name that stays put wins even if it comes after every rename in the folder.
+    let mut first = HashMap::with_capacity(slots.len());
     for (i, s) in slots.iter().enumerate() {
-        by_name.entry(fold(s.last())).or_default().push(i);
+        if s.new.is_none() {
+            first.entry(fold(s.current)).or_insert(i);
+        }
     }
-    slots
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            s.new?;
-            let same = &by_name[&fold(s.last())];
-            // Prefer naming an entry that keeps its name ("x already exists") over another renamed one.
-            same.iter().copied().filter(|&j| j != i).min_by_key(|&j| (slots[j].new.is_some(), j))
-        })
-        .collect()
+    let mut out = vec![None; slots.len()];
+    for (i, s) in slots.iter().enumerate() {
+        let Some(new) = s.new else { continue };
+        let j = *first.entry(fold(new)).or_insert(i);
+        if j != i {
+            out[i] = Some(j);
+            // Only the first rename needs a later match. All others point to the first.
+            if slots[j].new.is_some() && out[j].is_none() {
+                out[j] = Some(i);
+            }
+        }
+    }
+    out
 }
