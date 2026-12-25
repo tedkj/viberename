@@ -2668,6 +2668,9 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
         }
     }
     let mut r = report(&b, &cur, &want, &failed);
+    // A file we located but could not rename (for example, one in use) can still
+    // be undone later. Only items we actually tried belong to this decision.
+    let retry_undo = undoing && finish && want.iter().any(|(i, name)| cur[*i] != *name);
     let dirs = dirs_now(&b.items, &cur);
     // An undo's item whose folder does not answer (a drive unplugged, a share down) is not
     // settled: closing the batch, or giving the item its old name in the journal, would lose its
@@ -2762,6 +2765,7 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
         (true, true) => State::Running,
         (true, false) => State::Undoing,
         (false, true) => State::Done,
+        (false, false) if retry_undo => State::Done,
         // Given up: undone but for what it gave up on, which History counts on its own
         // (with nothing undone too: what is left is given up on, nothing is still to undo).
         (false, false) if give_up => State::Undone,
@@ -2769,7 +2773,7 @@ fn recovery(j: &Journal, id: &str, want: Want, give_up: bool, asked: Option<&Wai
         (false, false) => State::Done,
     };
     // Kept for a later Undo with part of it undone. A batch given up on has its own flag.
-    b.partly = b.state != State::Undone && !renaming && !unreached.is_empty() && (b.partly || back);
+    b.partly = b.state != State::Undone && !renaming && (retry_undo || !unreached.is_empty()) && (b.partly || back);
     b.waiting = waiting;
     // Otherwise the batch stays (History holds the last known names; Undo takes back what it can).
     if b.state == State::Done && nothing_left {
